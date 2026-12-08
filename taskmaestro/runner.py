@@ -473,7 +473,7 @@ class Runner:
         # Fan-in: one named input field per upstream reference.
         field_values = Runner._resolve_named_dependencies(deps, outputs, config_fields)
         field_values.update(config_values)
-        return get_input_type(task_cls).model_validate(field_values)
+        return get_input_type(task_cls)(**field_values)
 
     @staticmethod
     def _resolve_named_dependencies(
@@ -538,7 +538,7 @@ class Runner:
             try:
                 deadline.check()
                 input_type = get_input_type(task_cls)
-                item_input = input_type.model_validate(item_input_values)
+                item_input = input_type(**item_input_values)
                 self._arm(item_task.timeout_seconds, f"{parent_task.name}[{key}]", deadline)
                 try:
                     output = item_task.run(item_input, item_ctx)
