@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
 from taskmaestro import (
     EmptyConfig,
@@ -314,3 +314,56 @@ class TestOptionalConfigFields:
         Workflow.builder(name="opt").add_task(Up).add_task(
             Down, depends_on=Up, config_fields=["value"]
         ).build()
+
+
+class _NoteSource(Task[NumberInput, _AllOptionalInput]):
+    name = "up"
+
+    def run(self, input: NumberInput, ctx: ExecutionContext) -> _AllOptionalInput:
+        return _AllOptionalInput(note="upstream")
+
+
+class TestConfigFieldPrecedence:
+    def test_named_dependency_on_config_field_uses_default_when_omitted(self) -> None:
+        workflow = (
+            Workflow.builder(name="opt")
+            .add_task(_NoteSource)
+            .add_task(
+                _AllOptionalTask,
+                depends_on={"note": ("up", "note")},
+                config_fields=["note"],
+            )
+            .build()
+        )
+        job = Job(
+            workflow=workflow,
+            config=NumberInput(value=1),
+            job_configuration=JobConfiguration({}),
+        )
+        Runner().run(job)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result == NumberOutput(value=0)
+
+    def test_dependent_root_model_uses_default_when_omitted(self) -> None:
+        class Numbers(RootModel[list[int]]):
+            root: list[int] = [7]
+
+        class Sum(Task[Numbers, NumberOutput]):
+            name = "sum"
+
+            def run(self, input: Numbers, ctx: ExecutionContext) -> NumberOutput:
+                return NumberOutput(value=sum(input.root))
+
+        workflow = (
+            Workflow.builder(name="opt")
+            .add_task(_NoteSource)
+            .add_task(Sum, depends_on=_NoteSource, config_fields=["root"])
+            .build()
+        )
+        job = Job(
+            workflow=workflow,
+            config=NumberInput(value=1),
+            job_configuration=JobConfiguration({}),
+        )
+        Runner().run(job)
+        assert job.result == NumberOutput(value=7)

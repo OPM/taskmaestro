@@ -600,6 +600,12 @@ class Workflow:
                             f"Fan-in field '{field_name}' not found on {downstream_input.__name__}"
                         )
                     field_annotation = model_fields[field_name].annotation
+                    if field_name in cf and not isinstance(
+                        upstream_ref, (CollectionRef, FirstOfRef)
+                    ):
+                        # The runner never reads this dependency's value: the
+                        # config value or the model default takes its place.
+                        continue
                     if isinstance(upstream_ref, CollectionRef):
                         if field_name in cf:
                             raise WorkflowDefinitionError(
