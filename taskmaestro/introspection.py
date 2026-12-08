@@ -210,7 +210,7 @@ def jsonable(value: object, path: str) -> Any:
 def missing_config_fields(workflow: Workflow, config: JobConfiguration) -> dict[str, list[str]]:
     """Return the declared config fields that the input does not supply, per task."""
     return {
-        name: sorted(workflow.get_config_fields(name) - config.config_fields_for_task(name))
+        name: sorted(workflow.required_config_fields(name) - config.config_fields_for_task(name))
         for name, _task in workflow.topological_order()
     }
 

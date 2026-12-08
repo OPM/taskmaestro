@@ -123,7 +123,7 @@ class Job(Generic[C]):
         (or, for a single whole-output dependency, the wrong) input.
         """
         for task_name in self.workflow._tasks:
-            expected = self.workflow.get_config_fields(task_name)
+            expected = self.workflow.required_config_fields(task_name)
             if not expected:
                 continue
             supplied = (
@@ -144,7 +144,9 @@ class Job(Generic[C]):
         # Configured and mapped roots do not consume job.config directly.
         for task_name in self.workflow.input_root_names():
             expected_input = get_input_type(self.workflow._tasks[task_name])
-            if not isinstance(config, expected_input):
+            if not isinstance(config, expected_input) and not (
+                isinstance(config, EmptyConfig) and _all_optional(expected_input)
+            ):
                 raise WorkflowDefinitionError(
                     f"Root task '{task_name}' expects input type "
                     f"{expected_input.__name__} but got {type(config).__name__}"
@@ -192,3 +194,8 @@ class Job(Generic[C]):
                     raise WorkflowDefinitionError(
                         f"Invalid mapping item '{key}' for task '{task_name}': {exc}"
                     ) from exc
+
+
+def _all_optional(input_type: type[BaseModel]) -> bool:
+    """Whether every field of the input model has a default."""
+    return not any(field.is_required() for field in input_type.model_fields.values())

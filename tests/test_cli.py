@@ -54,7 +54,7 @@ class UnsupportedTask(Task[UnsupportedInput, UnsupportedInput]):
 class ConfigValuesInput(BaseModel):
     """Accepts arbitrary values so tests can exercise raw config value reporting."""
 
-    value: Any = None
+    value: Any
     end_date: Any = None
     started: Any = None
     grid_case: Any = None
@@ -593,7 +593,8 @@ def test_workflow_describe_reports_missing_config_fields(
     task = json.loads(capsys.readouterr().out)["tasks"][0]
     assert task["config_fields"] == ["end_date", "grid_case", "value"]
     assert task["provided_config_fields"] == ["end_date"]
-    assert task["missing_config_fields"] == ["grid_case", "value"]
+    # grid_case has a model default, so it may be omitted.
+    assert task["missing_config_fields"] == ["value"]
     assert task["config_values"] == {"end_date": "2030-01-01"}
 
     # Validation and execution stay strict about missing configuration.
@@ -601,7 +602,6 @@ def test_workflow_describe_reports_missing_config_fields(
     result = json.loads(capsys.readouterr().out)
     assert result["error"]["task"] == "config_values"
     assert result["error"]["issues"] == [
-        {"field": "grid_case", "code": "missing"},
         {"field": "value", "code": "missing"},
     ]
 

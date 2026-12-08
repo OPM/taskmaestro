@@ -26,7 +26,7 @@ from taskmaestro.exceptions import (
     TaskTimeoutError,
 )
 from taskmaestro.hooks.base import BaseHook, Event
-from taskmaestro.job import Job, JobConfiguration, JobStatus, TaskResult, TaskStatus
+from taskmaestro.job import EmptyConfig, Job, JobConfiguration, JobStatus, TaskResult, TaskStatus
 from taskmaestro.mapping import MappedOutput, TaskMap
 from taskmaestro.task import Task, get_input_type, get_output_type
 from taskmaestro.workflow import Workflow
@@ -274,7 +274,7 @@ class Runner:
                         )
                     else:
                         task_input = self._build_task_input(
-                            job, task_cls, deps, config_values, outputs
+                            job, task_cls, deps, config_values, outputs, set(config_fields)
                         )
                         self._arm(task.timeout_seconds, task.name, deadline)
                         try:
@@ -433,22 +433,36 @@ class Runner:
         deps: Any,
         config_values: dict[str, Any],
         outputs: dict[str, BaseModel],
+        config_fields: set[str] | None = None,
     ) -> Any:
         """Assemble one (unmapped) task's input from upstream outputs and config."""
+        config_fields = config_fields or set()
+        configured = bool(config_fields)
         if deps is None:
-            if config_values:
-                # Root task with config: build input from config values
-                return get_input_type(task_cls).model_validate(config_values)
+            if config_values or configured:
+                # Configured root: build input from config values, so omitted
+                # optional fields take their defaults instead of job.config.
+                input_type = get_input_type(task_cls)
+                if not config_values:
+                    # model_validate({}) would treat {} as a RootModel's root value.
+                    return input_type()
+                return input_type.model_validate(config_values)
+            input_type = get_input_type(task_cls)
+            if isinstance(job.config, EmptyConfig) and not isinstance(job.config, input_type):
+                # All-optional input and no config supplied: use defaults.
+                return input_type()
             return job.config
         if isinstance(deps, str):
-            if not config_values:
+            if not config_values and not configured:
                 return outputs[deps]
             # Single dep with config: decompose upstream, merge with config
             input_type = get_input_type(task_cls)
             upstream_data = outputs[deps].model_dump()
             down_fields = input_type.model_fields
             merged: dict[str, object] = {
-                k: v for k, v in upstream_data.items() if k in down_fields
+                k: v
+                for k, v in upstream_data.items()
+                if k in down_fields and k not in config_fields
             }
             merged.update(config_values)
             return input_type.model_validate(merged)
