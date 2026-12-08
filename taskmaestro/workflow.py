@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import types
 import typing
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import date
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, get_origin
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, TypeAdapter, ValidationError
 
 if TYPE_CHECKING:
     from taskmaestro.context import ExecutionContext
@@ -171,6 +172,20 @@ def _accepts_truthiness(annotation: Any) -> bool:
     return False
 
 
+def _accepts_field_name(name: str, info: Any, config: Mapping[str, Any]) -> bool:
+    """Whether the input model validates a payload keyed by the field name."""
+    if config.get("populate_by_name") or config.get("validate_by_name"):
+        return True
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    if alias is None:
+        return True
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    return any(
+        (choice.path if isinstance(choice, AliasPath) else [choice]) == [name]
+        for choice in choices
+    )
+
+
 class Workflow:
     """A DAG of tasks. Linear pipelines are a special case."""
 
@@ -189,6 +204,7 @@ class Workflow:
         self._tasks: dict[str, type[Task[Any, Any]]] = {}
         self._dependencies: dict[str, StoredDeps] = {}
         self._config_fields: dict[str, set[str]] = {}
+        self._config_defaults: dict[str, dict[str, Any]] = {}
         self._task_maps: dict[str, TaskMap] = {}
         self._guards: dict[str, Guard] = {}
         self._result_task_name: str | None = None
@@ -314,6 +330,21 @@ class Workflow:
             names.add(guard.ref.task_name)
         return names
 
+    def get_config_defaults(self, task_name: str) -> dict[str, Any]:
+        """Return the per-instance config defaults for a task (empty if none)."""
+        return copy.deepcopy(self._config_defaults.get(task_name, {}))
+
+    def effective_config(
+        self, task_name: str, job_configuration: JobConfiguration | None
+    ) -> dict[str, Any]:
+        """Merge a task's config defaults with run-time config, which wins."""
+        supplied = (
+            job_configuration.get_config_for_task(task_name)
+            if job_configuration is not None
+            else {}
+        )
+        return {**self.get_config_defaults(task_name), **supplied}
+
     def get_config_fields(self, task_name: str) -> set[str]:
         """Return the set of config field names for a task, or empty set."""
         return self._config_fields.get(task_name, set())
@@ -351,6 +382,7 @@ class Workflow:
         self._validate_references()
         self._validate_acyclic()
         self._validate_task_maps()
+        self._validate_config_defaults()
         self._validate_guards()
         self._validate_types()
         self._validate_result_task()
@@ -455,6 +487,79 @@ class Workflow:
                         f"Required field '{field_name}' on {input_type.__name__} is not "
                         f"covered for mapped task '{task_name}'"
                     )
+
+    def _validate_config_defaults(self) -> None:
+        """Check default keys are declared config fields and values match field types."""
+        for task_name, defaults in self._config_defaults.items():
+            input_type = get_input_type(self._tasks[task_name])
+            config_fields = self.get_config_fields(task_name)
+            for field_name in defaults:
+                if field_name not in config_fields:
+                    raise WorkflowDefinitionError(
+                        f"Config default '{task_name}.{field_name}' is not listed in config_fields"
+                    )
+                if field_name not in input_type.model_fields:
+                    raise WorkflowDefinitionError(
+                        f"Config default '{task_name}.{field_name}' is not a field of "
+                        f"{input_type.__name__}"
+                    )
+            self._check_default_values(
+                task_name, input_type, defaults, self.get_config_fields(task_name)
+            )
+
+    @staticmethod
+    def _check_default_values(
+        task_name: str,
+        input_type: type[BaseModel],
+        defaults: Mapping[str, Any],
+        config_fields: Collection[str],
+    ) -> None:
+        """Reject defaults that the input model would not accept at run time.
+
+        All defaults are validated together, by field name exactly as the runner
+        assembles the input. While required fields without a default remain, the
+        rest of the input arrives at run time, so errors that a top-level field
+        validator may raise for a missing sibling (assertions, value errors) and exceptions
+        from validators needing the full input are tolerated. Type errors and,
+        once every required field has a default, any error are rejected.
+        """
+        fields = input_type.model_fields
+        for name in defaults:
+            if not _accepts_field_name(name, fields[name], input_type.model_config):
+                raise WorkflowDefinitionError(
+                    f"Config default '{task_name}.{name}' targets an aliased field; the runner "
+                    f"supplies field names, so enable populate_by_name on {input_type.__name__}"
+                )
+        # Fields still supplied by run-time config or upstream tasks.
+        incomplete = any(
+            name not in defaults and (info.is_required() or name in config_fields)
+            for name, info in fields.items()
+        )
+        names = set(defaults)
+        try:
+            input_type.model_validate(copy.deepcopy(dict(defaults)))
+            return
+        except ValidationError as exc:
+            errors = exc.errors()
+        except Exception as exc:
+            if incomplete:
+                return
+            raise WorkflowDefinitionError(
+                f"Invalid config defaults for '{task_name}': {exc!r}"
+            ) from exc
+        context_errors = {"assertion_error", "value_error"}
+        bad = [
+            error
+            for error in errors
+            if not incomplete
+            or (
+                error["loc"]
+                and error["loc"][0] in names
+                and not (error["type"] in context_errors and len(error["loc"]) == 1)
+            )
+        ]
+        if bad:
+            raise WorkflowDefinitionError(f"Invalid config defaults for '{task_name}': {bad}")
 
     def _validate_types(self) -> None:
         """Validate type compatibility for all edges."""
@@ -989,6 +1094,7 @@ class WorkflowBuilder:
         self._workflow._tasks = {}
         self._workflow._dependencies = {}
         self._workflow._config_fields = {}
+        self._workflow._config_defaults = {}
         self._workflow._task_maps = {}
         self._workflow._guards = {}
         self._workflow._result_task_name = None
@@ -1075,6 +1181,7 @@ class WorkflowBuilder:
             | None
         ) = None,
         config_fields: list[str] | None = None,
+        config_defaults: Mapping[str, Any] | None = None,
         mapped_over: TaskMap | None = None,
         when: Condition | None = None,
     ) -> WorkflowBuilder:
@@ -1092,6 +1199,9 @@ class WorkflowBuilder:
         - ``{"field": output_reference, ...}`` — fan-in with field routing
         - ``{"field": collect(...), ...}`` — collect outputs into a list or dictionary
         - ``{"field": first_of(a, b), ...}`` — take whichever conditional branch ran
+
+        ``config_defaults`` gives this instance default values for fields listed
+        in ``config_fields``; a run-time ``JobConfiguration`` value overrides them.
 
         ``mapped_over`` expands this logical task over a configured mapping.
 
@@ -1155,6 +1265,8 @@ class WorkflowBuilder:
 
         if config_fields is not None:
             wf._config_fields[task_name] = set(config_fields)
+        if config_defaults:
+            wf._config_defaults[task_name] = copy.deepcopy(dict(config_defaults))
         if mapped_over is not None:
             wf._task_maps[task_name] = mapped_over
         if when is not None:
@@ -1175,6 +1287,7 @@ class WorkflowBuilder:
             | None
         ) = None,
         config_fields: list[str] | None = None,
+        config_defaults: Mapping[str, Any] | None = None,
         mapped_over: TaskMap | None = None,
         when: Condition | None = None,
         **input_dependencies: OutputReference | CollectionDependency | FirstOfDependency,
@@ -1191,6 +1304,10 @@ class WorkflowBuilder:
             # keyword input dependency for a field named "when".
             input_dependencies = {**input_dependencies, "when": when}
             when = None
+        if config_defaults is not None and not isinstance(config_defaults, Mapping):
+            # ``config_defaults`` was previously a plain keyword input dependency.
+            input_dependencies = {**input_dependencies, "config_defaults": config_defaults}
+            config_defaults = None
         if input_dependencies:
             if depends_on is not None:
                 raise WorkflowDefinitionError(
@@ -1202,6 +1319,7 @@ class WorkflowBuilder:
             name=name,
             depends_on=depends_on,
             config_fields=config_fields,
+            config_defaults=config_defaults,
             mapped_over=mapped_over,
             when=when,
         )
@@ -1224,6 +1342,7 @@ class WorkflowBuilder:
             | None
         ) = None,
         config_fields: list[str] | None = None,
+        config_defaults: Mapping[str, Any] | None = None,
         when: Condition | None = None,
         **input_dependencies: OutputReference | CollectionDependency | FirstOfDependency,
     ) -> TaskHandle[MappedOutput[O]]:
@@ -1233,6 +1352,7 @@ class WorkflowBuilder:
             name=name,
             depends_on=depends_on,
             config_fields=config_fields,
+            config_defaults=config_defaults,
             mapped_over=TaskMap(
                 over=over,
                 key_as=key_as,
@@ -1267,6 +1387,9 @@ class WorkflowBuilder:
         }
         workflow._config_fields = {
             name: set(fields) for name, fields in source._config_fields.items()
+        }
+        workflow._config_defaults = {
+            name: dict(values) for name, values in source._config_defaults.items()
         }
         workflow._task_maps = dict(source._task_maps)
         workflow._guards = dict(source._guards)

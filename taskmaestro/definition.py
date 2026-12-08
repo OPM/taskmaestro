@@ -11,19 +11,21 @@ Problems are reported as ``DefinitionError``.
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import tempfile
 from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
+from pydantic import PydanticSchemaGenerationError, TypeAdapter
 from pydantic.json_schema import GenerateJsonSchema
 
 from taskmaestro.discovery import registered_task_names
-from taskmaestro.exceptions import ConfigLoadError, DefinitionError
+from taskmaestro.exceptions import ConfigLoadError, DefinitionError, WorkflowDefinitionError
 from taskmaestro.introspection import (
     TaskSchemaGenerator,
     describe_workflow,
@@ -32,6 +34,7 @@ from taskmaestro.introspection import (
     jsonable,
     task_descriptor,
 )
+from taskmaestro.task import get_input_type
 from taskmaestro.yaml_config import import_class, resolve_task, workflow_imports, yaml_load
 
 SchemaGenerator = type[GenerateJsonSchema]
@@ -465,6 +468,75 @@ def _class_task_id(cls: type[Any], class_ids: dict[type[Any], str]) -> str | Non
         return None
 
 
+def _check_lossless(input_type: Any, defaults: dict[str, Any], exported: dict[str, Any]) -> None:
+    """Raise if reloading the export gives different values for the defaulted fields.
+
+    Compares through the whole input model when the defaults alone can build it,
+    otherwise field by field through the field types.
+    """
+    try:
+        original = input_type.model_validate(copy.deepcopy(defaults))
+    except Exception:
+        original = None
+    if original is not None:
+        try:
+            reloaded = input_type.model_validate(copy.deepcopy(exported))
+        except Exception as exc:
+            raise WorkflowDefinitionError(f"the export does not reload: {exc!r}") from exc
+        changed = [key for key in defaults if getattr(original, key) != getattr(reloaded, key)]
+    else:
+        changed = []
+        for key, value in defaults.items():
+            adapter: TypeAdapter[Any] = TypeAdapter(
+                tuple[input_type.model_fields[key].rebuild_annotation()],  # type: ignore[misc, arg-type]
+                config=input_type.model_config,
+            )
+            try:
+                before = adapter.validate_python((copy.deepcopy(value),))
+            except ValueError:
+                continue  # needs model validators: cannot be compared on its own
+            try:
+                after = adapter.validate_python((copy.deepcopy(exported[key]),))
+            except Exception as exc:
+                raise WorkflowDefinitionError(f"the export does not reload: {exc!r}") from exc
+            if before != after:
+                changed.append(key)
+    if changed:
+        raise WorkflowDefinitionError(f"the export reloads {changed} to different values")
+
+
+def _default_inputs(workflow: Any, name: str, cls: Any) -> dict[str, Any]:
+    """Config defaults of a task in JSON form, serialised by their input field type."""
+    defaults = workflow.get_config_defaults(name)
+    if not defaults:
+        return {}
+    input_type = get_input_type(cls)
+    dumped: dict[str, Any] = {}
+    for key, value in defaults.items():
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(
+                tuple[input_type.model_fields[key].rebuild_annotation()],  # type: ignore[misc, arg-type]
+                config=input_type.model_config,
+            )
+            dumped[key] = adapter.dump_python((value,), mode="json", by_alias=True)[0]
+        except (PydanticSchemaGenerationError, TypeError, ValueError) as exc:
+            raise DefinitionError(
+                f"Cannot export config default '{name}.{key}': {exc}", task=name, field=key
+            ) from exc
+    exported = cast(dict[str, Any], _jsonable(dumped, name))
+    try:
+        # The exported form must reload as input through the model's validators.
+        type(workflow)._check_default_values(
+            name, input_type, copy.deepcopy(exported), workflow.get_config_fields(name)
+        )
+        _check_lossless(input_type, defaults, exported)
+    except (WorkflowDefinitionError, ValueError) as exc:
+        raise DefinitionError(
+            f"Cannot export config defaults of '{name}': {exc}", task=name
+        ) from exc
+    return exported
+
+
 def definition_from_workflow(
     workflow: Any,
     registered_id: str | None,
@@ -510,7 +582,8 @@ def definition_from_workflow(
             node["when"] = _guard_document(workflow, guard)
             has_dependents.add(guard.ref.task_name)
         definition["nodes"].append(node)
-        definition["inputs"][name] = {}
+        # Per-instance config defaults become ordinary input values.
+        definition["inputs"][name] = _default_inputs(workflow, name, cls)
 
         deps = workflow.get_dependencies(name)
         if deps is None:

@@ -154,6 +154,50 @@ def test_definition_from_registered_style_workflow(tmp_path: Path) -> None:
     ]
 
 
+def test_definition_from_workflow_exports_config_defaults_as_inputs() -> None:
+    workflow = (
+        Workflow.builder(name="defaults")
+        .add_task(AddOne, config_fields=["value"], config_defaults={"value": 3})
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {AddOne: "add_one"})
+
+    assert definition["editable"] is not False
+    assert definition["readonly_reasons"] == []
+    assert definition["inputs"] == {"add_one": {"value": 3}}
+
+
+def test_definition_from_workflow_serialises_enum_defaults() -> None:
+    import enum
+
+    from pydantic import BaseModel
+
+    from taskmaestro import Task
+
+    class Mode(enum.Enum):
+        A = "a"
+
+    class ModeInput(BaseModel):
+        mode: Mode
+
+    class ModeTask(Task[ModeInput, NumberOutput]):
+        name = "mode_task"
+
+        def run(self, input: ModeInput, ctx: ExecutionContext) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="modes")
+        .add_task(ModeTask, config_fields=["mode"], config_defaults={"mode": Mode.A})
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {ModeTask: "mode_task"})
+
+    assert definition["inputs"] == {"mode_task": {"mode": "a"}}
+
+
 def test_describe_yaml_reports_errors_instead_of_raising(tmp_path: Path) -> None:
     folder = _write(tmp_path / "wf", inputs="first: {value: 3}\n")
 
@@ -615,3 +659,349 @@ def test_failed_write_keeps_the_original_file(
         write_definition(definition, folder)
     assert (folder / "workflow.yaml").read_text() == WORKFLOW
     assert sorted(path.name for path in folder.iterdir()) == ["workflow.yaml"]
+
+
+def test_definition_from_workflow_reports_unserialisable_defaults() -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    from taskmaestro import Task
+
+    class Opaque:
+        pass
+
+    class OpaqueInput(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        thing: Opaque
+
+    class OpaqueTask(Task[OpaqueInput, NumberOutput]):
+        name = "opaque_task"
+
+        def run(self, input: OpaqueInput, ctx: ExecutionContext) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="opaque")
+        .add_task(OpaqueTask, config_fields=["thing"], config_defaults={"thing": Opaque()})
+        .build()
+    )
+
+    with pytest.raises(DefinitionError):
+        definition_from_workflow(workflow, None, {OpaqueTask: "opaque_task"})
+
+
+def test_definition_from_workflow_exports_nested_defaults_with_aliases() -> None:
+    from pydantic import BaseModel, Field
+
+    from taskmaestro import Task
+
+    class Settings(BaseModel):
+        value: int = Field(alias="external_value")
+
+    class SettingsInput(BaseModel):
+        settings: Settings
+
+    class SettingsTask(Task[SettingsInput, NumberOutput]):
+        name = "settings_task"
+
+        def run(self, input: SettingsInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=input.settings.value)
+
+    workflow = (
+        Workflow.builder(name="aliased")
+        .add_task(
+            SettingsTask,
+            config_fields=["settings"],
+            config_defaults={"settings": Settings(external_value=7)},
+        )
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {SettingsTask: "settings_task"})
+
+    assert definition["inputs"] == {"settings_task": {"settings": {"external_value": 7}}}
+
+
+def test_definition_from_workflow_rejects_defaults_that_do_not_round_trip() -> None:
+    from pydantic import BaseModel, Json
+
+    from taskmaestro import Task
+
+    class Settings(BaseModel):
+        values: Json[list[int]]
+
+    class SettingsInput(BaseModel):
+        settings: Settings
+
+    class JsonTask(Task[SettingsInput, NumberOutput]):
+        name = "json_task"
+
+        def run(self, input: SettingsInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=len(input.settings.values))
+
+    workflow = (
+        Workflow.builder(name="jsonwf")
+        .add_task(
+            JsonTask,
+            config_fields=["settings"],
+            config_defaults={"settings": Settings(values="[1, 2]")},
+        )
+        .build()
+    )
+
+    with pytest.raises(DefinitionError, match="json_task"):
+        definition_from_workflow(workflow, None, {JsonTask: "json_task"})
+
+
+def test_definition_from_workflow_export_does_not_mutate_or_misvalidate_defaults() -> None:
+    from pydantic import BaseModel, field_validator
+
+    from taskmaestro import Task
+
+    class ScaledInput(BaseModel):
+        values: list[int]
+
+        @field_validator("values", mode="before")
+        @classmethod
+        def _scale(cls, v: list[int]) -> list[int]:
+            for i in range(len(v)):
+                v[i] *= 1000
+            return v
+
+    class ScaledTask(Task[ScaledInput, NumberOutput]):
+        name = "scaled_task"
+
+        def run(self, input: ScaledInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=len(input.values))
+
+    workflow = (
+        Workflow.builder(name="scaled")
+        .add_task(ScaledTask, config_fields=["values"], config_defaults={"values": [1]})
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {ScaledTask: "scaled_task"})
+
+    assert definition["inputs"] == {"scaled_task": {"values": [1]}}
+
+
+def test_definition_from_workflow_rejects_lossy_exports() -> None:
+    from pydantic import BaseModel, SecretStr
+
+    from taskmaestro import Task
+
+    class SecretInput(BaseModel):
+        token: SecretStr
+
+    class SecretTask(Task[SecretInput, NumberOutput]):
+        name = "secret_task"
+
+        def run(self, input: SecretInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="secretwf")
+        .add_task(
+            SecretTask, config_fields=["token"], config_defaults={"token": SecretStr("hunter2")}
+        )
+        .build()
+    )
+
+    with pytest.raises(DefinitionError, match="different values"):
+        definition_from_workflow(workflow, None, {SecretTask: "secret_task"})
+
+
+def test_definition_from_workflow_exports_partial_defaults() -> None:
+    from pydantic import BaseModel
+
+    from taskmaestro import Task
+
+    class RangeInput(BaseModel):
+        lower: float
+        upper: float
+
+    class RangeTask(Task[RangeInput, NumberOutput]):
+        name = "range_task"
+
+        def run(self, input: RangeInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="partial")
+        .add_task(RangeTask, config_fields=["lower", "upper"], config_defaults={"upper": 2.0})
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {RangeTask: "range_task"})
+
+    assert definition["inputs"] == {"range_task": {"upper": 2.0}}
+
+
+def test_definition_from_workflow_lossless_check_covers_partial_defaults() -> None:
+    from pydantic import BaseModel, SecretStr
+
+    from taskmaestro import Task
+
+    class SecretInput(BaseModel):
+        token: SecretStr
+        other: int
+
+    class SecretTask(Task[SecretInput, NumberOutput]):
+        name = "secret_task"
+
+        def run(self, input: SecretInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="secretwf")
+        .add_task(
+            SecretTask,
+            config_fields=["token", "other"],
+            config_defaults={"token": SecretStr("hunter2")},
+        )
+        .build()
+    )
+
+    with pytest.raises(DefinitionError, match="different values"):
+        definition_from_workflow(workflow, None, {SecretTask: "secret_task"})
+
+
+def test_definition_from_workflow_ignores_unconfigured_generated_fields() -> None:
+    from uuid import UUID, uuid4
+
+    from pydantic import BaseModel, Field
+
+    from taskmaestro import Task
+
+    class IdInput(BaseModel):
+        value: int
+        request_id: UUID = Field(default_factory=uuid4)
+
+    class IdTask(Task[IdInput, NumberOutput]):
+        name = "id_task"
+
+        def run(self, input: IdInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=input.value)
+
+    workflow = (
+        Workflow.builder(name="idwf")
+        .add_task(IdTask, config_fields=["value"], config_defaults={"value": 1})
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, None, {IdTask: "id_task"})
+
+    assert definition["inputs"] == {"id_task": {"value": 1}}
+
+
+def test_definition_from_workflow_partial_defaults_edge_cases() -> None:
+    from pydantic import BaseModel, Json, field_validator
+
+    from taskmaestro import Task
+
+    class Settings(BaseModel):
+        values: Json[list[int]]
+
+    class PartialInput(BaseModel):
+        depth: float
+        settings: Settings | None = None
+        other: int
+
+        @field_validator("depth", mode="before")
+        @classmethod
+        def _parse(cls, v: Any) -> float:
+            return float(str(v).removesuffix("m"))
+
+    class PartialTask(Task[PartialInput, NumberOutput]):
+        name = "partial_task"
+
+        def run(self, input: PartialInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    def export(defaults: dict[str, Any]) -> dict[str, Any]:
+        workflow = (
+            Workflow.builder(name="partial")
+            .add_task(
+                PartialTask,
+                config_fields=["depth", "settings", "other"],
+                config_defaults=defaults,
+            )
+            .build()
+        )
+        return definition_from_workflow(workflow, None, {PartialTask: "partial_task"})
+
+    assert export({"depth": "1000m"})["inputs"] == {"partial_task": {"depth": "1000m"}}
+    with pytest.raises(DefinitionError):
+        export({"settings": Settings(values="[1]")})
+
+
+def test_definition_from_workflow_wraps_reload_failures() -> None:
+    from pathlib import Path
+
+    from pydantic import BaseModel, field_validator
+
+    from taskmaestro import Task
+
+    class PathInput(BaseModel):
+        path: Path
+        other: int = 1
+
+        @field_validator("path", mode="before")
+        @classmethod
+        def _resolve(cls, v: Any) -> Any:
+            return v.resolve()
+
+    class PathTask(Task[PathInput, NumberOutput]):
+        name = "path_task"
+
+        def run(self, input: PathInput, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="pathwf")
+        .add_task(
+            PathTask, config_fields=["path", "other"], config_defaults={"path": Path("/tmp")}
+        )
+        .build()
+    )
+
+    with pytest.raises(DefinitionError, match="does not reload"):
+        definition_from_workflow(workflow, None, {PathTask: "path_task"})
+
+
+def test_definition_from_workflow_wraps_partial_reload_failures() -> None:
+    from pathlib import Path
+
+    from pydantic import BaseModel, field_validator
+
+    from taskmaestro import Task
+
+    class Inner(BaseModel):
+        path: Path
+
+        @field_validator("path", mode="before")
+        @classmethod
+        def _resolve(cls, v: Any) -> Any:
+            return v.resolve()
+
+    class Outer(BaseModel):
+        inner: Inner
+        other: int
+
+    class OuterTask(Task[Outer, NumberOutput]):
+        name = "outer_task"
+
+        def run(self, input: Outer, ctx: Any) -> NumberOutput:
+            return NumberOutput(value=1)
+
+    workflow = (
+        Workflow.builder(name="outerwf")
+        .add_task(
+            OuterTask,
+            config_fields=["inner", "other"],
+            config_defaults={"inner": Inner(path=Path("/tmp"))},
+        )
+        .build()
+    )
+
+    with pytest.raises(DefinitionError, match="does not reload"):
+        definition_from_workflow(workflow, None, {OuterTask: "outer_task"})

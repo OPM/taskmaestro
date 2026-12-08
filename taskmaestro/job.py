@@ -126,11 +126,7 @@ class Job(Generic[C]):
             expected = self.workflow.get_config_fields(task_name)
             if not expected:
                 continue
-            supplied = (
-                self.job_configuration.config_fields_for_task(task_name)
-                if self.job_configuration is not None
-                else set()
-            )
+            supplied = set(self.workflow.effective_config(task_name, self.job_configuration))
             missing = expected - supplied
             if missing:
                 raise WorkflowDefinitionError(
@@ -160,7 +156,7 @@ class Job(Generic[C]):
                 raise WorkflowDefinitionError(
                     f"Mapped task '{task_name}' requires JobConfiguration"
                 )
-            task_config = self.job_configuration.get_config_for_task(task_name)
+            task_config = self.workflow.effective_config(task_name, self.job_configuration)
             if task_map.over not in task_config:
                 raise WorkflowDefinitionError(
                     f"Mapped task '{task_name}' requires configuration field '{task_map.over}'"

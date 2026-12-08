@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import signal
 import threading
 import time
@@ -237,10 +238,16 @@ class Runner:
                 config_fields = workflow.get_config_fields(task_name)
                 task_map = workflow.get_task_map(task_name)
                 all_config_values = (
-                    job_config.get_config_for_task(task_name)
-                    if job_config and (config_fields or task_map is not None)
+                    workflow.effective_config(task_name, job_config)
+                    if config_fields or task_map is not None
                     else {}
                 )
+                supplied_keys = (
+                    set(job_config.get_config_for_task(task_name))
+                    if job_config is not None
+                    else set()
+                )
+                default_names = set(workflow.get_config_defaults(task_name)) - supplied_keys
                 # Mapped tasks consume the map source themselves; every other
                 # configured value is passed through to the input model as before.
                 config_values = {
@@ -268,6 +275,7 @@ class Runner:
                             deps,
                             config_values,
                             all_config_values,
+                            default_names,
                             outputs,
                             ctx,
                             deadline,
@@ -387,9 +395,9 @@ class Runner:
                     missing,
                 )
                 continue
-            if not issubclass(task_cls, ContextFlag) or job_configuration is None:
+            if not issubclass(task_cls, ContextFlag):
                 continue
-            key = job_configuration.get_config_for_task(name).get("key")
+            key = workflow.effective_config(name, job_configuration).get("key")
             if isinstance(key, str) and not ctx.has(key):
                 missing.append(f"'{key}' (task '{prefix}{name}')")
 
@@ -489,6 +497,7 @@ class Runner:
         deps: Any,
         config_values: dict[str, Any],
         all_config_values: dict[str, Any],
+        default_names: set[str],
         outputs: dict[str, BaseModel],
         ctx: ExecutionContext,
         deadline: _Deadline,
@@ -507,6 +516,9 @@ class Runner:
             item_task = task_cls()
             item_task.name = parent_task.name
             item_input_values = dict(shared_values)
+            # In-place validators must not leak one item's changes into the next.
+            for field_name in default_names & item_input_values.keys():
+                item_input_values[field_name] = copy.deepcopy(item_input_values[field_name])
             item_input_values[task_map.key_as] = key
             item_input_values[task_map.value_as] = value
             item_ctx = ctx.child(task_name=parent_task.name, item_key=key)

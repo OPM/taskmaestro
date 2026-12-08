@@ -210,7 +210,9 @@ def jsonable(value: object, path: str) -> Any:
 def missing_config_fields(workflow: Workflow, config: JobConfiguration) -> dict[str, list[str]]:
     """Return the declared config fields that the input does not supply, per task."""
     return {
-        name: sorted(workflow.get_config_fields(name) - config.config_fields_for_task(name))
+        name: sorted(
+            workflow.get_config_fields(name) - set(workflow.effective_config(name, config))
+        )
         for name, _task in workflow.topological_order()
     }
 
@@ -278,8 +280,11 @@ def _describe_loaded(
         # runtime-only markers pass through unchanged.
         values = {
             name: {
-                field: jsonable(value, f"{name}.{field}")
-                for field, value in sorted(config.get_config_for_task(name).items())
+                **(_default_values(workflow, name) or {}),
+                **{
+                    field: jsonable(value, f"{name}.{field}")
+                    for field, value in sorted(config.get_config_for_task(name).items())
+                },
             }
             for name, _task in workflow.topological_order()
         }
@@ -353,6 +358,32 @@ def task_descriptor(
     }
 
 
+def _default_values(workflow: Workflow, name: str) -> dict[str, Any] | None:
+    """The task's config defaults as JSON values, or None if it has none.
+
+    Serialised by input field type, since defaults are validated Python values
+    (models, enums, ...) rather than raw YAML data; values that cannot be
+    serialised are shown as their ``repr``.
+    """
+    defaults = workflow.get_config_defaults(name)
+    if not defaults:
+        return None
+    input_type = get_input_type(workflow._tasks[name])
+    dumped: dict[str, Any] = {}
+    for field, value in sorted(defaults.items()):
+        try:
+            adapter: TypeAdapter[Any] = TypeAdapter(
+                tuple[input_type.model_fields[field].rebuild_annotation()],  # type: ignore[misc, arg-type]
+                config=input_type.model_config,
+            )
+            dumped[field] = jsonable(
+                adapter.dump_python((value,), mode="json", by_alias=True)[0], f"{name}.{field}"
+            )
+        except (PydanticSchemaGenerationError, TypeError, ValueError):
+            dumped[field] = repr(value)
+    return dumped
+
+
 def describe_workflow(
     workflow: Workflow,
     *,
@@ -364,7 +395,8 @@ def describe_workflow(
     """Describe a workflow's tasks, dependencies and schemas without running it.
 
     ``configured``, ``missing`` and ``values`` report per-task input state and
-    are ``None`` in the output when not supplied.
+    are ``None`` in the output when not supplied; without ``values``, a task's
+    ``config_values`` holds its ``config_defaults``, if it has any.
     """
     tasks: list[dict[str, Any]] = []
     for name, task in workflow.topological_order():
@@ -379,7 +411,9 @@ def describe_workflow(
                 "config_fields": sorted(workflow.get_config_fields(name)),
                 "provided_config_fields": configured[name] if configured is not None else None,
                 "missing_config_fields": missing[name] if missing is not None else None,
-                "config_values": values[name] if values is not None else None,
+                "config_values": (
+                    values[name] if values is not None else _default_values(workflow, name)
+                ),
                 "required_input_fields": sorted(
                     field for field, info in input_type.model_fields.items() if info.is_required()
                 ),

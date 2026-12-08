@@ -912,3 +912,21 @@ workflow:
         assert 'mapped_number["mapped_number<br/>map over: items"]' in diagram
         assert "items, multiplier" in diagram
         assert ".root: dict&lsaquo;str, NumberOutput&rsaquo;" in diagram
+
+
+def test_workflow_task_requires_defaults_for_map_source() -> None:
+    from taskmaestro import workflow_task
+
+    builder = Workflow.builder("inner_map")
+    base = builder.task(AddOne, config_fields=["value"], config_defaults={"value": 1})
+    builder.map_task(
+        MappedNumber,
+        over="items",
+        key_as="item_name",
+        value_as="amount",
+        config_fields=["multiplier"],
+        config_defaults={"multiplier": 2},
+        base=base,
+    )
+    with pytest.raises(WorkflowDefinitionError, match=r"mapped_number\.items"):
+        workflow_task(builder.build())

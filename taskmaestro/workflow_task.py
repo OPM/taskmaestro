@@ -12,6 +12,19 @@ from taskmaestro.task import Task, get_input_type
 from taskmaestro.workflow import Workflow
 
 
+def _unsourced_config(workflow: Workflow) -> list[str]:
+    """Config fields and map sources that have no config default."""
+    missing: list[str] = []
+    for name in workflow._tasks:
+        required = set(workflow.get_config_fields(name))
+        task_map = workflow.get_task_map(name)
+        if task_map is not None:
+            required.add(task_map.over)
+        defaults = workflow.get_config_defaults(name)
+        missing.extend(f"{name}.{key}" for key in sorted(required - defaults.keys()))
+    return missing
+
+
 def workflow_task(
     workflow: Workflow,
     *,
@@ -51,16 +64,22 @@ def workflow_task(
     all_roots_configured = False
 
     if len(roots) == 0:
-        if job_configuration is not None:
-            # All roots have config_fields covered by job_configuration.
-            # The wrapper is self-contained — use EmptyConfig as input type.
-            all_roots_configured = True
-            input_type: type[Any] = EmptyConfig
-        else:
-            raise WorkflowDefinitionError(
-                f"Inner workflow '{workflow.name}' has no root tasks without config_fields; "
-                f"cannot derive input type for workflow_task"
-            )
+        if job_configuration is None:
+            if not any(workflow.get_config_defaults(name) for name in workflow._tasks):
+                raise WorkflowDefinitionError(
+                    f"Inner workflow '{workflow.name}' has no root tasks without config_fields; "
+                    f"cannot derive input type for workflow_task"
+                )
+            unsourced = _unsourced_config(workflow)
+            if unsourced:
+                raise WorkflowDefinitionError(
+                    f"Inner workflow '{workflow.name}' needs a job_configuration or "
+                    f"config_defaults for: {unsourced}"
+                )
+        # Every root is configured by job_configuration or config_defaults, so the
+        # wrapper is self-contained: use EmptyConfig as input type.
+        all_roots_configured = True
+        input_type: type[Any] = EmptyConfig
     elif len(roots) > 1:
         root_names = [r[0] for r in roots]
         raise WorkflowDefinitionError(

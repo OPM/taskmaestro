@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from taskmaestro import (
     EmptyConfig,
@@ -17,7 +27,9 @@ from taskmaestro import (
     Task,
     TaskHandle,
     Workflow,
+    WorkflowBuilder,
     WorkflowDefinitionError,
+    workflow_task,
 )
 from taskmaestro.exceptions import CycleDetectedError, IncompleteInputError
 from taskmaestro.hooks.base import BaseHook
@@ -1188,3 +1200,496 @@ class TestConfigFields:
         """get_config_fields returns empty set for unknown task."""
         wf = Workflow(name="empty")
         assert wf.get_config_fields("nonexistent") == set()
+
+
+class _DepthInput(BaseModel):
+    top_depth: float
+    label: str = "x"
+
+
+class _DepthOutput(BaseModel):
+    depth: float
+
+
+class _DepthTask(Task[_DepthInput, _DepthOutput]):
+    name = "depth_task"
+
+    def run(self, input: _DepthInput, ctx: ExecutionContext) -> _DepthOutput:
+        return _DepthOutput(depth=input.top_depth)
+
+
+def _depths(workflow: Workflow, config: dict[str, dict[str, object]]) -> dict[str, float]:
+    job = Job(workflow, EmptyConfig(), job_configuration=JobConfiguration(config))
+    Runner().run(job)
+    return {r.task_name: r.output.depth for r in job.task_results if r.output is not None}  # type: ignore[attr-defined]
+
+
+def test_config_defaults_per_instance_and_override() -> None:
+    builder = Workflow.builder(name="depths", result_task="middle")
+    for name, depth in (("top", 1000), ("middle", 1200.0)):
+        builder.task(
+            _DepthTask,
+            name=name,
+            config_fields=["top_depth"],
+            config_defaults={"top_depth": depth},
+        )
+    workflow = builder.build()
+    assert workflow.get_config_defaults("middle") == {"top_depth": 1200.0}
+    assert _depths(workflow, {}) == {"top": 1000, "middle": 1200.0}
+    assert _depths(workflow, {"middle": {"top_depth": 5.0}}) == {"top": 1000, "middle": 5.0}
+
+
+def test_describe_reports_config_defaults_as_config_values() -> None:
+    from taskmaestro.introspection import describe_workflow
+
+    builder = Workflow.builder(name="depths", result_task="middle")
+    builder.task(_DepthTask, name="top", config_fields=["top_depth"])
+    builder.task(
+        _DepthTask,
+        name="middle",
+        config_fields=["top_depth"],
+        config_defaults={"top_depth": 1200.0},
+    )
+    tasks = {t["name"]: t for t in describe_workflow(builder.build())["tasks"]}
+    assert tasks["middle"]["config_values"] == {"top_depth": 1200.0}
+    assert tasks["top"]["config_values"] is None
+
+
+@pytest.mark.parametrize(
+    "defaults",
+    [{"label": "y"}, {"nope": 1}, {"top_depth": "deep"}],
+)
+def test_config_defaults_validation(defaults: dict[str, object]) -> None:
+    builder = Workflow.builder(name="bad")
+    builder.task(_DepthTask, config_fields=["top_depth"], config_defaults=defaults)
+    with pytest.raises(WorkflowDefinitionError):
+        builder.build()
+
+
+def test_missing_config_without_default_still_rejected() -> None:
+    builder = Workflow.builder(name="nodefault")
+    builder.task(_DepthTask, config_fields=["top_depth"])
+    workflow = builder.build()
+    with pytest.raises(WorkflowDefinitionError):
+        Job(workflow, EmptyConfig(), job_configuration=JobConfiguration({}))
+
+
+class _Sub(BaseModel):
+    a: int
+
+
+class _NestedInput(BaseModel):
+    sub: _Sub
+
+
+class _UnitInput(BaseModel):
+    depth: float
+
+    @field_validator("depth", mode="before")
+    @classmethod
+    def _strip_unit(cls, v: object) -> object:
+        return float(v.rstrip("m")) if isinstance(v, str) else v
+
+
+class _RangeInput(BaseModel):
+    lower: float
+    upper: float
+
+    @model_validator(mode="after")
+    def _ordered(self) -> _RangeInput:
+        assert self.lower <= self.upper
+        return self
+
+
+class _BoundInput(BaseModel):
+    lower: float
+    upper: float
+
+    @field_validator("upper")
+    @classmethod
+    def _above_lower(cls, v: float, info: ValidationInfo) -> float:
+        assert v >= info.data.get("lower", 0)
+        return v
+
+
+class _AliasedInput(BaseModel):
+    top_depth: float = Field(alias="depth")
+
+
+class _FrozenInput(BaseModel):
+    top_depth: float = Field(frozen=True)
+
+
+class _ListInput(BaseModel):
+    values: list[int]
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def _scale(cls, v: list[int]) -> list[int]:
+        for i in range(len(v)):
+            v[i] *= 1000
+        return v
+
+
+def _builder_for(
+    input_type: type[BaseModel],
+    defaults: dict[str, object],
+    depth: Callable[[Any], float] = lambda _input: 0.0,
+    config_fields: list[str] | None = None,
+) -> WorkflowBuilder:
+    """Single task 't' on ``input_type`` whose config_fields all have defaults."""
+
+    class _Task(Task[input_type, _DepthOutput]):  # type: ignore[valid-type]
+        name = "t"
+
+        def run(self, input: Any, ctx: ExecutionContext) -> _DepthOutput:
+            return _DepthOutput(depth=depth(input))
+
+    builder = Workflow.builder(name="single")
+    builder.task(_Task, config_fields=config_fields or list(defaults), config_defaults=defaults)
+    return builder
+
+
+@pytest.mark.parametrize(
+    ("input_type", "defaults", "depth", "expected"),
+    [
+        (_NestedInput, {"sub": {"a": 1}}, lambda i: i.sub.a, 1),
+        (_UnitInput, {"depth": "1000m"}, lambda i: i.depth, 1000.0),
+        (_RangeInput, {"lower": 1.0, "upper": 2.0}, lambda i: i.upper, 2.0),
+        (_BoundInput, {"lower": -10.0, "upper": -5.0}, lambda i: i.upper, -5.0),
+        (_FrozenInput, {"top_depth": 1.0}, lambda i: i.top_depth, 1.0),
+    ],
+    ids=["nested", "field-validator", "model-validator", "sibling-defaults", "frozen"],
+)
+def test_config_defaults_valid_values(
+    input_type: type[BaseModel],
+    defaults: dict[str, object],
+    depth: Callable[[Any], float],
+    expected: float,
+) -> None:
+    workflow = _builder_for(input_type, defaults, depth).build()
+    assert _depths(workflow, {}) == {"t": expected}
+
+
+@pytest.mark.parametrize(
+    ("input_type", "defaults"),
+    [
+        (_ListInput, {"values": ["bad"]}),
+        (_ListInput, {"values": None}),
+        (_FrozenInput, {"top_depth": "x"}),
+        (_AliasedInput, {"top_depth": 1.0}),
+        (_BoundInput, {"lower": 0.0, "upper": -5.0}),
+        (_BoundInput, {"lower": "x"}),
+    ],
+    ids=["nested-value", "validator-raises", "frozen", "aliased", "complete-assert", "type-error"],
+)
+def test_config_defaults_invalid_values(
+    input_type: type[BaseModel], defaults: dict[str, object]
+) -> None:
+    with pytest.raises(WorkflowDefinitionError):
+        _builder_for(input_type, defaults).build()
+
+
+def test_config_defaults_not_mutated_by_validators() -> None:
+    workflow = _builder_for(_ListInput, {"values": [1]}, lambda i: i.values[0]).build()
+    assert _depths(workflow, {}) == {"t": 1000}
+    assert workflow.get_config_defaults("t") == {"values": [1]}
+
+
+def test_workflow_task_accepts_roots_configured_by_defaults() -> None:
+    builder = Workflow.builder(name="inner_defaults")
+    builder.task(_DepthTask, config_fields=["top_depth"], config_defaults={"top_depth": 3.0})
+    outer = Workflow(name="outer", tasks=[workflow_task(builder.build())])
+    job = Job(outer, EmptyConfig())
+    Runner().run(job)
+    assert job.status == JobStatus.COMPLETED
+
+
+class _NeedsAllFieldsInput(BaseModel):
+    lower: float
+    upper: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _needs_both(cls, data: dict[str, Any]) -> dict[str, Any]:
+        data["upper"] - data["lower"]  # KeyError while only some fields are known
+        return data
+
+
+def test_config_defaults_tolerate_validators_needing_the_full_input() -> None:
+    class _Task(Task[_NeedsAllFieldsInput, _DepthOutput]):
+        name = "t"
+
+        def run(self, input: Any, ctx: ExecutionContext) -> _DepthOutput:
+            return _DepthOutput(depth=input.upper)
+
+    builder = Workflow.builder(name="single")
+    builder.task(_Task, config_fields=["lower", "upper"], config_defaults={"lower": 1.0})
+    builder.build()
+
+
+def test_config_defaults_for_config_field_that_is_not_an_input_field() -> None:
+    builder = Workflow.builder(name="ghost")
+    builder.task(_DepthTask, config_fields=["top_depth", "ghost"], config_defaults={"ghost": 1})
+    with pytest.raises(WorkflowDefinitionError, match="not a field"):
+        builder.build()
+
+
+def test_config_defaults_tolerate_sibling_dependent_errors() -> None:
+    workflow = _builder_for(
+        _BoundInput, {"upper": -5.0}, lambda i: i.upper, config_fields=["lower", "upper"]
+    ).build()
+    assert _depths(workflow, {"t": {"lower": -10.0}}) == {"t": -5.0}
+
+
+def test_workflow_task_rejects_partially_defaulted_roots() -> None:
+    builder = Workflow.builder(name="inner_partial")
+    builder.task(
+        _DepthTask,
+        config_fields=["top_depth", "extra"],
+        config_defaults={"top_depth": 3.0},
+    )
+    with pytest.raises(WorkflowDefinitionError, match="extra"):
+        workflow_task(builder.build())
+
+
+class _PositiveSettings(BaseModel):
+    value: int
+
+    @field_validator("value")
+    @classmethod
+    def _positive(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("negative")
+        return v
+
+
+class _SettingsInput(BaseModel):
+    settings: _PositiveSettings
+    other: float
+
+
+def test_config_defaults_reject_invalid_nested_value_while_siblings_missing() -> None:
+    builder = _builder_for(
+        _SettingsInput, {"settings": {"value": -1}}, config_fields=["settings", "other"]
+    )
+    with pytest.raises(WorkflowDefinitionError, match="Invalid config defaults"):
+        builder.build()
+
+
+class _DefaultedLowerInput(BaseModel):
+    lower: float = 0
+    upper: float
+
+    @field_validator("upper")
+    @classmethod
+    def _above_lower(cls, v: float, info: ValidationInfo) -> float:
+        assert v >= info.data.get("lower", 0)
+        return v
+
+
+def test_config_defaults_defer_to_config_field_with_model_default() -> None:
+    workflow = _builder_for(
+        _DefaultedLowerInput, {"upper": -5.0}, lambda i: i.upper, config_fields=["lower", "upper"]
+    ).build()
+    assert _depths(workflow, {"t": {"lower": -10.0}}) == {"t": -5.0}
+
+
+class _ScaledListInput(BaseModel):
+    values: list[int]
+    item: str = ""
+    amount: int = 0
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def _scale(cls, v: list[int]) -> list[int]:
+        for i in range(len(v)):
+            v[i] *= 10
+        return v
+
+
+def test_mapped_items_do_not_share_mutable_defaults() -> None:
+    seen: list[list[int]] = []
+
+    class _MapTask(Task[_ScaledListInput, _DepthOutput]):
+        name = "m"
+
+        def run(self, input: _ScaledListInput, ctx: ExecutionContext) -> _DepthOutput:
+            seen.append(list(input.values))
+            return _DepthOutput(depth=0.0)
+
+    builder = Workflow.builder(name="mapped_defaults")
+    builder.map_task(
+        _MapTask,
+        over="items",
+        key_as="item",
+        value_as="amount",
+        config_fields=["values"],
+        config_defaults={"values": [1]},
+    )
+    job = Job(
+        builder.build(),
+        EmptyConfig(),
+        job_configuration=JobConfiguration({"m": {"items": {"a": 1, "b": 2}}}),
+    )
+    Runner().run(job)
+    assert job.status == JobStatus.COMPLETED
+    assert seen == [[10], [10]]
+
+
+class _SelfAliasedInput(BaseModel):
+    value: int = Field(alias="value")
+
+
+class _PathInput(BaseModel):
+    value: int = Field(validation_alias=AliasChoices(AliasPath("value"), "legacy_value"))
+
+
+class _NamePopulatedInput(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    value: int = Field(alias="external")
+
+
+class _ChoicesInput(BaseModel):
+    value: int = Field(validation_alias=AliasChoices("value", "legacy_value"))
+
+
+@pytest.mark.parametrize(
+    "input_type", [_SelfAliasedInput, _ChoicesInput, _PathInput, _NamePopulatedInput]
+)
+def test_config_defaults_accept_aliases_that_accept_the_field_name(
+    input_type: type[BaseModel],
+) -> None:
+    workflow = _builder_for(input_type, {"value": 4}, lambda i: i.value).build()
+    assert _depths(workflow, {}) == {"t": 4}
+
+
+class _RangeAfterInput(BaseModel):
+    low: float
+    high: float
+
+    @model_validator(mode="after")
+    def _ordered(self) -> _RangeAfterInput:
+        assert self.low <= self.high
+        return self
+
+
+def test_config_defaults_reject_whole_model_errors_when_complete() -> None:
+    with pytest.raises(WorkflowDefinitionError, match="Invalid config defaults"):
+        _builder_for(_RangeAfterInput, {"low": 10.0, "high": 5.0}).build()
+
+
+def test_config_defaults_keyword_is_still_an_input_dependency() -> None:
+    class _ConsumerInput(BaseModel):
+        config_defaults: NumberOutput
+
+    class _Consumer(Task[_ConsumerInput, NumberOutput]):
+        name = "consumer"
+
+        def run(self, input: _ConsumerInput, ctx: ExecutionContext) -> NumberOutput:
+            return input.config_defaults
+
+    builder = Workflow.builder(name="kw")
+    source = builder.task(AddOne)
+    builder.task(_Consumer, config_defaults=source)
+    result = Runner().run(Job(builder.build(), NumberInput(value=1)))
+    assert result.result == NumberOutput(value=2)
+
+
+def test_mapped_runtime_overrides_are_not_copied() -> None:
+    class _OpaqueInput(BaseModel):
+        marker: object = None
+        item: str = ""
+        amount: int = 0
+
+    seen: list[object] = []
+
+    class _OpaqueTask(Task[_OpaqueInput, _DepthOutput]):
+        name = "o"
+
+        def run(self, input: _OpaqueInput, ctx: ExecutionContext) -> _DepthOutput:
+            seen.append(input.marker)
+            return _DepthOutput(depth=0.0)
+
+    class _Uncopyable:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            raise TypeError("no copies")
+
+    marker = _Uncopyable()
+    builder = Workflow.builder(name="mapped_override")
+    builder.map_task(
+        _OpaqueTask,
+        over="items",
+        key_as="item",
+        value_as="amount",
+        config_fields=["marker"],
+        config_defaults={"marker": None},
+    )
+    job = Job(
+        builder.build(),
+        EmptyConfig(),
+        job_configuration=JobConfiguration({"o": {"items": {"a": 1}, "marker": marker}}),
+    )
+    Runner().run(job)
+    assert job.status == JobStatus.COMPLETED
+    assert seen == [marker]
+
+
+def test_map_task_config_defaults_keyword_is_still_an_input_dependency() -> None:
+    class _MapInput(BaseModel):
+        config_defaults: NumberOutput
+        item: str
+        amount: int
+
+    class _MapConsumer(Task[_MapInput, NumberOutput]):
+        name = "map_consumer"
+
+        def run(self, input: _MapInput, ctx: ExecutionContext) -> NumberOutput:
+            return NumberOutput(value=input.config_defaults.value + input.amount)
+
+    builder = Workflow.builder(name="kw_map")
+    source = builder.task(AddOne)
+    builder.map_task(
+        _MapConsumer,
+        over="items",
+        key_as="item",
+        value_as="amount",
+        config_defaults=source,
+    )
+    job = Job(
+        builder.build(),
+        NumberInput(value=1),
+        job_configuration=JobConfiguration({"map_consumer": {"items": {"a": 10}}}),
+    )
+    Runner().run(job)
+    assert job.status == JobStatus.COMPLETED
+
+
+def test_describe_serialises_validated_config_defaults() -> None:
+    import enum
+
+    from taskmaestro.introspection import describe_workflow
+
+    class Mode(enum.Enum):
+        FAST = "fast"
+
+    class Settings(BaseModel):
+        n: int
+
+    class Opaque:
+        pass
+
+    class _DescribeInput(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        settings: Settings
+        mode: Mode
+        thing: Opaque
+
+    workflow = _builder_for(
+        _DescribeInput,
+        {"settings": Settings(n=1), "mode": Mode.FAST, "thing": Opaque()},
+    ).build()
+    values = describe_workflow(workflow)["tasks"][0]["config_values"]
+    assert values["settings"] == {"n": 1}
+    assert values["mode"] == "fast"
+    assert values["thing"].startswith("<")

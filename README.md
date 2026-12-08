@@ -203,6 +203,18 @@ result = Runner().run(job)
 
 Every declared config field, on root, dependent and mapped tasks alike, must have a value in the `JobConfiguration`; otherwise `Job(...)` raises `WorkflowDefinitionError`.
 
+When the same task class appears several times, give each instance its own defaults with `config_defaults` (accepted by `task()`, `add_task()` and `map_task()`). Keys must be listed in `config_fields` and be input fields, and values are validated against the field types when the workflow is built (`WorkflowDefinitionError` otherwise). A value in the `JobConfiguration` overrides the default, and a defaulted field no longer has to be supplied:
+
+```python
+for name, depth in (("top", 1000.0), ("middle", 1200.0), ("base", 1500.0)):
+    builder.task(
+        CreateSurface,
+        name=name,
+        config_fields=["top_depth"],
+        config_defaults={"top_depth": depth},
+    )
+```
+
 ## Nested Workflows
 
 A workflow can be wrapped as a typed task and used inside a larger workflow. Its input
