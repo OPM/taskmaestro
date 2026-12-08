@@ -25,7 +25,8 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.4,<3.0",
-    "pyyaml>=6.0,<7.0",
+    # 6.0.4 regressed merge key precedence (yaml/pyyaml#953); relax once fixed.
+    "pyyaml>=6.0,<6.0.4",
 ]
 
 [project.scripts]
