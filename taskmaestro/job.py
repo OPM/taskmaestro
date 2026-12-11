@@ -10,6 +10,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from taskmaestro._config_copy import copy_config
 from taskmaestro.exceptions import WorkflowDefinitionError
 from taskmaestro.task import get_input_type
 from taskmaestro.workflow import Workflow
@@ -189,7 +190,7 @@ class Job(Generic[C]):
                         f"Mapping keys for task '{task_name}' must be strings"
                     )
                 try:
-                    item_adapter.validate_python((key, value))
+                    item_adapter.validate_python((key, copy_config(value)))
                 except ValidationError as exc:
                     raise WorkflowDefinitionError(
                         f"Invalid mapping item '{key}' for task '{task_name}': {exc}"
