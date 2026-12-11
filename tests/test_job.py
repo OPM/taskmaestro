@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import BaseModel, RootModel
 
 from taskmaestro import (
     EmptyConfig,
+    ExecutionContext,
     Job,
     JobConfiguration,
     JobStatus,
+    Runner,
+    Task,
     Workflow,
     WorkflowDefinitionError,
 )
@@ -178,3 +182,181 @@ class TestJobWithConfiguration:
         wf = Workflow(name="test", tasks=[AddOne, Double])
         job = Job(workflow=wf, config=NumberInput(value=5))
         assert job.job_configuration is None
+
+
+class _OptionalInput(BaseModel):
+    path: str
+    note: str | None = None
+
+
+class _OptionalTask(Task[_OptionalInput, NumberOutput]):
+    name = "optional_task"
+
+    def run(self, input: _OptionalInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=0 if input.note is None else len(input.note))
+
+
+class _AllOptionalInput(BaseModel):
+    note: str | None = None
+
+
+class _StrDefaultInput(BaseModel):
+    value: int = 42
+
+
+class _AllOptionalTask(Task[_AllOptionalInput, NumberOutput]):
+    name = "all_optional_task"
+
+    def run(self, input: _AllOptionalInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=0 if input.note is None else len(input.note))
+
+
+class TestOptionalConfigFields:
+    def _workflow(self) -> Workflow:
+        return (
+            Workflow.builder(name="opt")
+            .add_task(_OptionalTask, config_fields=["path", "note"])
+            .build()
+        )
+
+    def test_field_with_default_may_be_omitted(self) -> None:
+        job = Job(
+            workflow=self._workflow(),
+            config=EmptyConfig(),
+            job_configuration=JobConfiguration({"optional_task": {"path": "a"}}),
+        )
+        Runner().run(job)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result == NumberOutput(value=0)
+
+    def test_all_optional_root_omitted_uses_defaults(self) -> None:
+        workflow = (
+            Workflow.builder(name="opt").add_task(_AllOptionalTask, config_fields=["note"]).build()
+        )
+        job = Job(
+            workflow=workflow,
+            config=EmptyConfig(),
+            job_configuration=JobConfiguration({}),
+        )
+        Runner().run(job)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result == NumberOutput(value=0)
+
+    def test_all_optional_root_without_config_fields_uses_defaults(self) -> None:
+        workflow = Workflow.builder(name="opt").add_task(_AllOptionalTask).build()
+        job = Job(workflow=workflow, config=EmptyConfig())
+        Runner().run(job)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result == NumberOutput(value=0)
+
+    def test_supplied_value_overrides_default(self) -> None:
+        job = Job(
+            workflow=self._workflow(),
+            config=EmptyConfig(),
+            job_configuration=JobConfiguration({"optional_task": {"path": "a", "note": "abc"}}),
+        )
+        Runner().run(job)
+        assert job.result == NumberOutput(value=3)
+
+    def test_required_field_still_rejected(self) -> None:
+        with pytest.raises(
+            WorkflowDefinitionError, match=r"missing configuration fields \['path'\]"
+        ):
+            Job(
+                workflow=self._workflow(),
+                config=EmptyConfig(),
+                job_configuration=JobConfiguration({"optional_task": {"note": "x"}}),
+            )
+
+    def test_wrong_config_type_still_rejected_for_all_optional_root(self) -> None:
+        workflow = Workflow.builder(name="opt").add_task(_AllOptionalTask).build()
+        with pytest.raises(WorkflowDefinitionError, match="expects input type"):
+            Job(workflow=workflow, config=NumberInput(value=1))  # type: ignore[arg-type]
+
+    def test_omitted_config_field_ignores_upstream_value(self) -> None:
+        class Up(Task[NumberInput, _AllOptionalInput]):
+            name = "up"
+
+            def run(self, input: NumberInput, ctx: ExecutionContext) -> _AllOptionalInput:
+                return _AllOptionalInput(note="upstream")
+
+        workflow = (
+            Workflow.builder(name="opt")
+            .add_task(Up)
+            .add_task(_AllOptionalTask, depends_on=Up, config_fields=["note"])
+            .build()
+        )
+        job = Job(
+            workflow=workflow,
+            config=NumberInput(value=1),
+            job_configuration=JobConfiguration({}),
+        )
+        Runner().run(job)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result == NumberOutput(value=0)
+
+    def test_config_field_skips_upstream_type_check(self) -> None:
+        class StrOutput(BaseModel):
+            value: str
+
+        class Up(Task[NumberInput, StrOutput]):
+            name = "up"
+
+            def run(self, input: NumberInput, ctx: ExecutionContext) -> StrOutput:
+                return StrOutput(value="x")
+
+        class Down(Task[_StrDefaultInput, NumberOutput]):
+            name = "down"
+
+            def run(self, input: _StrDefaultInput, ctx: ExecutionContext) -> NumberOutput:
+                return NumberOutput(value=input.value)
+
+        Workflow.builder(name="opt").add_task(Up).add_task(
+            Down, depends_on=Up, config_fields=["value"]
+        ).build()
+
+
+class _NoteSource(Task[NumberInput, _AllOptionalInput]):
+    name = "up"
+
+    def run(self, input: NumberInput, ctx: ExecutionContext) -> _AllOptionalInput:
+        return _AllOptionalInput(note="upstream")
+
+
+class TestConfigFieldPrecedence:
+    def test_named_dependency_on_config_field_is_rejected(self) -> None:
+        with pytest.raises(WorkflowDefinitionError, match="named dependency and config_fields"):
+            (
+                Workflow.builder(name="opt")
+                .add_task(_NoteSource)
+                .add_task(
+                    _AllOptionalTask,
+                    depends_on={"note": ("up", "note")},
+                    config_fields=["note"],
+                )
+                .build()
+            )
+
+    def test_dependent_root_model_uses_default_when_omitted(self) -> None:
+        class Numbers(RootModel[list[int]]):
+            root: list[int] = [7]
+
+        class Sum(Task[Numbers, NumberOutput]):
+            name = "sum"
+
+            def run(self, input: Numbers, ctx: ExecutionContext) -> NumberOutput:
+                return NumberOutput(value=sum(input.root))
+
+        workflow = (
+            Workflow.builder(name="opt")
+            .add_task(_NoteSource)
+            .add_task(Sum, depends_on=_NoteSource, config_fields=["root"])
+            .build()
+        )
+        job = Job(
+            workflow=workflow,
+            config=NumberInput(value=1),
+            job_configuration=JobConfiguration({}),
+        )
+        Runner().run(job)
+        assert job.result == NumberOutput(value=7)

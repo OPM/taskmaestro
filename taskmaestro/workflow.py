@@ -318,6 +318,25 @@ class Workflow:
         """Return the set of config field names for a task, or empty set."""
         return self._config_fields.get(task_name, set())
 
+    def required_config_fields(self, task_name: str) -> set[str]:
+        """Return the config fields a job must supply.
+
+        Fields whose input model field has a default may be omitted; the map
+        source of a mapped task is always required.
+        """
+        fields = self.get_config_fields(task_name)
+        if not fields:
+            return set()
+        model_fields = get_input_type(self._tasks[task_name]).model_fields
+        task_map = self._task_maps.get(task_name)
+        return {
+            name
+            for name in fields
+            if (task_map is not None and name == task_map.over)
+            or name not in model_fields
+            or model_fields[name].is_required()
+        }
+
     def get_task_map(self, task_name: str) -> TaskMap | None:
         """Return the mapping declaration for a task, if it is mapped."""
         return self._task_maps.get(task_name)
@@ -511,7 +530,7 @@ class Workflow:
                             )
                     # Check upstream output fields that match downstream input
                     for field_name, field_info in up_fields.items():
-                        if field_name in down_fields:
+                        if field_name in down_fields and field_name not in cf:
                             up_annotation = field_info.annotation
                             down_annotation = down_fields[field_name].annotation
                             if (
@@ -581,12 +600,19 @@ class Workflow:
                             f"Fan-in field '{field_name}' not found on {downstream_input.__name__}"
                         )
                     field_annotation = model_fields[field_name].annotation
+                    if field_name in cf:
+                        kind = (
+                            "a collection"
+                            if isinstance(upstream_ref, CollectionRef)
+                            else "a first_of"
+                            if isinstance(upstream_ref, FirstOfRef)
+                            else "a named"
+                        )
+                        raise WorkflowDefinitionError(
+                            f"Field '{field_name}' on task '{name}' is supplied by both "
+                            f"{kind} dependency and config_fields"
+                        )
                     if isinstance(upstream_ref, CollectionRef):
-                        if field_name in cf:
-                            raise WorkflowDefinitionError(
-                                f"Field '{field_name}' on task '{name}' is supplied by both "
-                                "a collection dependency and config_fields"
-                            )
                         deps[field_name] = self._validate_collection(
                             name,
                             field_name,
@@ -595,11 +621,6 @@ class Workflow:
                         )
                         continue
                     if isinstance(upstream_ref, FirstOfRef):
-                        if field_name in cf:
-                            raise WorkflowDefinitionError(
-                                f"Field '{field_name}' on task '{name}' is supplied by both "
-                                "a first_of dependency and config_fields"
-                            )
                         self._validate_first_of(name, field_name, field_annotation, upstream_ref)
                         continue
                     if isinstance(upstream_ref, tuple):
