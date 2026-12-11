@@ -12,6 +12,23 @@ from taskmaestro.task import Task, get_input_type
 from taskmaestro.workflow import Workflow
 
 
+def _unsourced_config(workflow: Workflow, job_configuration: JobConfiguration) -> list[str]:
+    """Required config fields and map sources that ``job_configuration`` lacks.
+
+    A self-contained wrapper gets all inner configuration from ``job_configuration``
+    (config defaults included), so a gap here would only fail when the wrapper runs.
+    """
+    missing: list[str] = []
+    for name in workflow._tasks:
+        required = workflow.required_config_fields(name)
+        task_map = workflow.get_task_map(name)
+        if task_map is not None:
+            required = required | {task_map.over}
+        supplied = job_configuration.config_fields_for_task(name)
+        missing.extend(f"{name}.{field}" for field in sorted(required - supplied))
+    return missing
+
+
 def workflow_task(
     workflow: Workflow,
     *,
@@ -38,13 +55,18 @@ def workflow_task(
     Raises:
         WorkflowDefinitionError: If the inner workflow does not have exactly one
             root task without config_fields (unless all roots are covered by
-            job_configuration).
+            job_configuration), or if such a self-contained wrapper lacks a
+            required config field or map source in job_configuration and
+            config_defaults.
 
     At run time, a failure inside the inner workflow surfaces as
     :class:`~taskmaestro.exceptions.WorkflowTaskError`, which carries the
     completed inner :class:`~taskmaestro.job.Job` and chains the original
     exception as ``__cause__``.
     """
+    # Config defaults count as configuration, so a workflow whose configured
+    # roots are covered by defaults alone needs no job_configuration.
+    job_configuration = workflow.resolve_configuration(job_configuration)
     # Root tasks consuming the job input (not configured, not mapped).
     roots = [(name, workflow._tasks[name]) for name in workflow.input_root_names()]
 
@@ -54,6 +76,12 @@ def workflow_task(
         if job_configuration is not None:
             # All roots have config_fields covered by job_configuration.
             # The wrapper is self-contained — use EmptyConfig as input type.
+            unsourced = _unsourced_config(workflow, job_configuration)
+            if unsourced:
+                raise WorkflowDefinitionError(
+                    f"Inner workflow '{workflow.name}' needs a job_configuration or "
+                    f"config_defaults for: {unsourced}"
+                )
             all_roots_configured = True
             input_type: type[Any] = EmptyConfig
         else:

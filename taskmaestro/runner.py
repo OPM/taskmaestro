@@ -381,7 +381,9 @@ class Runner:
             if isinstance(inner_workflow, Workflow):
                 Runner._collect_missing_context_keys(
                     inner_workflow,
-                    getattr(task_cls, "_inner_job_configuration", None),
+                    inner_workflow.resolve_configuration(
+                        getattr(task_cls, "_inner_job_configuration", None)
+                    ),
                     ctx,
                     f"{prefix}{name}.",
                     missing,
