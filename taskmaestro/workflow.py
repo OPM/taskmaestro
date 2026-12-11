@@ -600,18 +600,19 @@ class Workflow:
                             f"Fan-in field '{field_name}' not found on {downstream_input.__name__}"
                         )
                     field_annotation = model_fields[field_name].annotation
-                    if field_name in cf and not isinstance(
-                        upstream_ref, (CollectionRef, FirstOfRef)
-                    ):
-                        # The runner never reads this dependency's value: the
-                        # config value or the model default takes its place.
-                        continue
+                    if field_name in cf:
+                        kind = (
+                            "a collection"
+                            if isinstance(upstream_ref, CollectionRef)
+                            else "a first_of"
+                            if isinstance(upstream_ref, FirstOfRef)
+                            else "a named"
+                        )
+                        raise WorkflowDefinitionError(
+                            f"Field '{field_name}' on task '{name}' is supplied by both "
+                            f"{kind} dependency and config_fields"
+                        )
                     if isinstance(upstream_ref, CollectionRef):
-                        if field_name in cf:
-                            raise WorkflowDefinitionError(
-                                f"Field '{field_name}' on task '{name}' is supplied by both "
-                                "a collection dependency and config_fields"
-                            )
                         deps[field_name] = self._validate_collection(
                             name,
                             field_name,
@@ -620,11 +621,6 @@ class Workflow:
                         )
                         continue
                     if isinstance(upstream_ref, FirstOfRef):
-                        if field_name in cf:
-                            raise WorkflowDefinitionError(
-                                f"Field '{field_name}' on task '{name}' is supplied by both "
-                                "a first_of dependency and config_fields"
-                            )
                         self._validate_first_of(name, field_name, field_annotation, upstream_ref)
                         continue
                     if isinstance(upstream_ref, tuple):

@@ -324,49 +324,18 @@ class _NoteSource(Task[NumberInput, _AllOptionalInput]):
 
 
 class TestConfigFieldPrecedence:
-    def test_named_dependency_on_config_field_uses_default_when_omitted(self) -> None:
-        workflow = (
-            Workflow.builder(name="opt")
-            .add_task(_NoteSource)
-            .add_task(
-                _AllOptionalTask,
-                depends_on={"note": ("up", "note")},
-                config_fields=["note"],
+    def test_named_dependency_on_config_field_is_rejected(self) -> None:
+        with pytest.raises(WorkflowDefinitionError, match="named dependency and config_fields"):
+            (
+                Workflow.builder(name="opt")
+                .add_task(_NoteSource)
+                .add_task(
+                    _AllOptionalTask,
+                    depends_on={"note": ("up", "note")},
+                    config_fields=["note"],
+                )
+                .build()
             )
-            .build()
-        )
-        job = Job(
-            workflow=workflow,
-            config=NumberInput(value=1),
-            job_configuration=JobConfiguration({}),
-        )
-        Runner().run(job)
-        assert job.status == JobStatus.COMPLETED
-        assert job.result == NumberOutput(value=0)
-
-    def test_named_dependency_on_root_model_uses_default_when_omitted(self) -> None:
-        class Numbers(RootModel[list[int]]):
-            root: list[int] = [7]
-
-        class Sum(Task[Numbers, NumberOutput]):
-            name = "sum"
-
-            def run(self, input: Numbers, ctx: ExecutionContext) -> NumberOutput:
-                return NumberOutput(value=sum(input.root))
-
-        workflow = (
-            Workflow.builder(name="opt")
-            .add_task(_NoteSource)
-            .add_task(Sum, depends_on={"root": ("up", "note")}, config_fields=["root"])
-            .build()
-        )
-        job = Job(
-            workflow=workflow,
-            config=NumberInput(value=1),
-            job_configuration=JobConfiguration({}),
-        )
-        Runner().run(job)
-        assert job.result == NumberOutput(value=7)
 
     def test_dependent_root_model_uses_default_when_omitted(self) -> None:
         class Numbers(RootModel[list[int]]):

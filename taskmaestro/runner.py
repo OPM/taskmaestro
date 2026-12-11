@@ -6,7 +6,7 @@ import signal
 import threading
 import time
 import warnings
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -271,7 +271,6 @@ class Runner:
                             outputs,
                             ctx,
                             deadline,
-                            set(config_fields),
                         )
                     else:
                         task_input = self._build_task_input(
@@ -471,7 +470,7 @@ class Runner:
             upstream_name, field_name = deps
             return getattr(outputs[upstream_name], field_name)
         # Fan-in: one named input field per upstream reference.
-        field_values = Runner._resolve_named_dependencies(deps, outputs, config_fields)
+        field_values = Runner._resolve_named_dependencies(deps, outputs)
         field_values.update(config_values)
         return get_input_type(task_cls)(**field_values)
 
@@ -479,17 +478,10 @@ class Runner:
     def _resolve_named_dependencies(
         deps: Mapping[str, Any],
         outputs: dict[str, BaseModel],
-        config_fields: Collection[str] = (),
     ) -> dict[str, object]:
-        """Resolve a fan-in dependency mapping to input field values.
-
-        Declared config fields are skipped: an omitted one takes its model
-        default rather than the upstream value.
-        """
+        """Resolve a fan-in dependency mapping to input field values."""
         values: dict[str, object] = {}
         for field_name, ref in deps.items():
-            if field_name in config_fields:
-                continue
             if isinstance(ref, CollectionRef):
                 values[field_name] = Runner._resolve_collection(ref, outputs)
             elif isinstance(ref, FirstOfRef):
@@ -514,12 +506,11 @@ class Runner:
         outputs: dict[str, BaseModel],
         ctx: ExecutionContext,
         deadline: _Deadline,
-        config_fields: set[str],
     ) -> BaseModel:
         """Run all configured items for one mapped workflow node."""
         source = all_config_values[task_map.over]
         assert isinstance(source, Mapping)  # validated when the Job was created
-        shared_values = self._mapped_shared_values(deps, config_values, outputs, config_fields)
+        shared_values = self._mapped_shared_values(deps, config_values, outputs)
         expected_output_type = get_output_type(task_cls)
         collected: dict[str, BaseModel] = {}
         errors: dict[str, Exception] = {}
@@ -588,13 +579,10 @@ class Runner:
         deps: Any,
         config_values: dict[str, Any],
         outputs: dict[str, BaseModel],
-        config_fields: set[str],
     ) -> dict[str, object]:
         """Resolve fields shared by every invocation of a mapped task."""
         values: dict[str, object] = (
-            self._resolve_named_dependencies(deps, outputs, config_fields)
-            if isinstance(deps, dict)
-            else {}
+            self._resolve_named_dependencies(deps, outputs) if isinstance(deps, dict) else {}
         )
         values.update(config_values)
         return values

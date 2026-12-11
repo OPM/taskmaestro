@@ -912,3 +912,37 @@ workflow:
         assert 'mapped_number["mapped_number<br/>map over: items"]' in diagram
         assert "items, multiplier" in diagram
         assert ".root: dict&lsaquo;str, NumberOutput&rsaquo;" in diagram
+
+
+class MappedOptionalInput(BaseModel):
+    item_name: str
+    amount: int
+    offset: int = 5
+
+
+class MappedOptional(Task[MappedOptionalInput, NumberOutput]):
+    name = "mapped_optional"
+
+    def run(self, input: MappedOptionalInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=input.amount + input.offset)
+
+
+def test_mapped_task_uses_default_for_omitted_optional_config_field() -> None:
+    workflow = (
+        Workflow.builder("mapped_optional")
+        .add_task(
+            MappedOptional,
+            config_fields=["offset"],
+            mapped_over=TaskMap(over="items", key_as="item_name", value_as="amount"),
+        )
+        .build()
+    )
+    job = Job(
+        workflow=workflow,
+        config=EmptyConfig(),
+        job_configuration=JobConfiguration({"mapped_optional": {"items": {"a": 1}}}),
+    )
+    Runner().run(job)
+    assert job.status == JobStatus.COMPLETED
+    assert job.result is not None
+    assert job.result.model_dump() == {"a": {"value": 6}}
