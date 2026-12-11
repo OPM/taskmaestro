@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from pydantic import BaseModel, RootModel
 
+from taskmaestro._config_copy import copy_config
 from taskmaestro.context import ExecutionContext
 from taskmaestro.dependencies import CollectionRef, FirstOfRef, OutputRef
 from taskmaestro.exceptions import (
@@ -436,6 +437,7 @@ class Runner:
         config_fields: set[str] | None = None,
     ) -> Any:
         """Assemble one (unmapped) task's input from upstream outputs and config."""
+        config_values = copy_config(config_values)
         config_fields = config_fields or set()
         configured = bool(config_fields)
         if deps is None:
@@ -510,7 +512,9 @@ class Runner:
         """Run all configured items for one mapped workflow node."""
         source = all_config_values[task_map.over]
         assert isinstance(source, Mapping)  # validated when the Job was created
-        shared_values = self._mapped_shared_values(deps, config_values, outputs)
+        shared_values = (
+            self._resolve_named_dependencies(deps, outputs) if isinstance(deps, dict) else {}
+        )
         expected_output_type = get_output_type(task_cls)
         collected: dict[str, BaseModel] = {}
         errors: dict[str, Exception] = {}
@@ -520,14 +524,15 @@ class Runner:
             assert isinstance(key, str)  # validated when the Job was created
             item_task = task_cls()
             item_task.name = parent_task.name
-            item_input_values = dict(shared_values)
-            item_input_values[task_map.key_as] = key
-            item_input_values[task_map.value_as] = value
             item_ctx = ctx.child(task_name=parent_task.name, item_key=key)
             item_started = datetime.now()
             self._emit(Event.MAP_ITEM_START, job, item_task, key)
             try:
                 deadline.check()
+                item_input_values = dict(shared_values)
+                # Copy the config values and item together, preserving aliases within this item.
+                item_input_values.update(copy_config({**config_values, task_map.value_as: value}))
+                item_input_values[task_map.key_as] = key
                 input_type = get_input_type(task_cls)
                 item_input = input_type(**item_input_values)
                 self._arm(item_task.timeout_seconds, f"{parent_task.name}[{key}]", deadline)
@@ -573,19 +578,6 @@ class Runner:
             raise MappedTaskExecutionError(parent_task.name, errors)
         mapped_output_type = MappedOutput[expected_output_type]  # type: ignore[valid-type]
         return mapped_output_type(root=collected)
-
-    def _mapped_shared_values(
-        self,
-        deps: Any,
-        config_values: dict[str, Any],
-        outputs: dict[str, BaseModel],
-    ) -> dict[str, object]:
-        """Resolve fields shared by every invocation of a mapped task."""
-        values: dict[str, object] = (
-            self._resolve_named_dependencies(deps, outputs) if isinstance(deps, dict) else {}
-        )
-        values.update(config_values)
-        return values
 
     @staticmethod
     def _resolve_output_ref(

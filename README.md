@@ -203,6 +203,8 @@ result = Runner().run(job)
 
 Every declared config field, on root, dependent and mapped tasks alike, must have a value in the `JobConfiguration`; otherwise `Job(...)` raises `WorkflowDefinitionError`. The exception is a field whose input model declares a default: it may be omitted and the default is used (a mapped task's map source is always required). A field cannot be both a named dependency (`depends_on={"field": ...}`) and a config field; the workflow is rejected at build time. When a single whole-output dependency (`depends_on=Upstream`) shares a field name with a config field, the config value overrides the upstream value, and an omitted one falls back to the model default.
 
+Plain built-in containers and Pydantic models supplied through `JobConfiguration` are copied per task invocation, including each mapped item. Runtime handles and other opaque objects are passed through unchanged. Upstream values can also be passed by reference; treat them as read-only. For models that need protection, consider `ConfigDict(frozen=True)` for field assignments (not mutations of nested containers), or `revalidate_instances="always"` where revalidation can build a fresh instance.
+
 ## Nested Workflows
 
 A workflow can be wrapped as a typed task and used inside a larger workflow. Its input
