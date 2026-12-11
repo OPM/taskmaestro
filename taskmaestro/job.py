@@ -91,7 +91,9 @@ class Job(Generic[C]):
     ) -> None:
         self.workflow = workflow
         self.config: C = config
-        self.job_configuration = job_configuration
+        # The effective configuration: the workflow's config defaults with the
+        # supplied values layered on top. Everything downstream reads this.
+        self.job_configuration = workflow.resolve_configuration(job_configuration)
         self.status: JobStatus = JobStatus.PENDING
         self.result: BaseModel | None = None
         self.error: str | None = None

@@ -203,6 +203,22 @@ result = Runner().run(job)
 
 Every declared config field, on root, dependent and mapped tasks alike, must have a value in the `JobConfiguration`; otherwise `Job(...)` raises `WorkflowDefinitionError`. The exception is a field whose input model declares a default: it may be omitted and the default is used (a mapped task's map source is always required). A field cannot be both a named dependency (`depends_on={"field": ...}`) and a config field; the workflow is rejected at build time. When a single whole-output dependency (`depends_on=Upstream`) shares a field name with a config field, the config value overrides the upstream value, and an omitted one falls back to the model default.
 
+When the same task class appears several times, give each instance its own defaults with `config_defaults` (accepted by `task()`, `add_task()` and `map_task()`). Keys must be listed in `config_fields`, and each value is checked against its field type when the workflow is built. A value in the `JobConfiguration` overrides the default, and a defaulted field no longer has to be supplied:
+
+```python
+for name, depth in (("top", 1000.0), ("middle", 1200.0), ("base", 1500.0)):
+    builder.task(
+        CreateSurface,
+        name=name,
+        config_fields=["top_depth"],
+        config_defaults={"top_depth": depth},
+    )
+```
+
+`Job` layers the supplied configuration over the defaults (`job.job_configuration` holds the result), so the rest of the input is validated exactly as for supplied values.
+
+Configuration reaches the input model by field name, so a default for an aliased field is rejected unless the model sets `populate_by_name` (or the field name is one of its validation aliases). `workflow_task` checks a self-contained inner workflow up front and names any required config field or map source that neither `job_configuration` nor `config_defaults` supplies. When a workflow is exported as a definition, each default must reload from its exported JSON to the same value; values that would not (such as `SecretStr`) raise `DefinitionError`.
+
 ## Nested Workflows
 
 A workflow can be wrapped as a typed task and used inside a larger workflow. Its input

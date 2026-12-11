@@ -28,7 +28,7 @@ from taskmaestro.dependencies import CollectionRef, FirstOfRef, OutputRef
 from taskmaestro.exceptions import ConfigLoadError, WorkflowDefinitionError
 from taskmaestro.job import EmptyConfig, Job, JobConfiguration
 from taskmaestro.task import get_input_type, get_output_type
-from taskmaestro.workflow import Workflow
+from taskmaestro.workflow import Workflow, config_field_adapter
 from taskmaestro.yaml_config import (
     load_input_configuration,
     load_workflow_only,
@@ -263,6 +263,9 @@ def _describe_loaded(
     missing = None
     values = None
     if config is not None:
+        # Config defaults count as supplied values; input values override them.
+        config = workflow.resolve_configuration(config)
+        assert config is not None
         missing = missing_config_fields(workflow, config)
         # Check the rest of the supplied config (map sources, root inputs)
         # without constructing hooks or executing any tasks. Missing config
@@ -356,6 +359,29 @@ def task_descriptor(
     }
 
 
+def config_default_values(workflow: Workflow, name: str) -> dict[str, Any]:
+    """Return a task's config defaults as plain JSON data (empty if none).
+
+    Each value is validated and serialised by its input field type, by alias and
+    in round-trip form, so it reads back as task input (enums as values, nested
+    models with their aliases, ``Json`` fields as JSON text, ...).
+    Raises ``TypeError``/``ValueError`` for values that have no JSON form.
+    """
+    defaults = workflow.get_config_defaults(name)
+    if not defaults:
+        return {}
+    input_type = get_input_type(workflow._tasks[name])
+    values: dict[str, Any] = {}
+    for field, value in sorted(defaults.items()):
+        adapter = config_field_adapter(input_type, field)
+        # Validate first, so a default given in raw form (``"base"`` for an
+        # enum) is dumped as the value the task actually receives.
+        validated = adapter.validate_python((value,))
+        dumped = adapter.dump_python(validated, mode="json", by_alias=True, round_trip=True)
+        values[field] = jsonable(dumped[0], f"{name}.{field}")
+    return values
+
+
 def describe_workflow(
     workflow: Workflow,
     *,
@@ -367,7 +393,8 @@ def describe_workflow(
     """Describe a workflow's tasks, dependencies and schemas without running it.
 
     ``configured``, ``missing`` and ``values`` report per-task input state and
-    are ``None`` in the output when not supplied.
+    are ``None`` in the output when not supplied. ``config_defaults`` lists the
+    values the workflow itself provides for config fields.
     """
     tasks: list[dict[str, Any]] = []
     for name, task in workflow.topological_order():
@@ -383,6 +410,7 @@ def describe_workflow(
                 "provided_config_fields": configured[name] if configured is not None else None,
                 "missing_config_fields": missing[name] if missing is not None else None,
                 "config_values": values[name] if values is not None else None,
+                "config_defaults": config_default_values(workflow, name),
                 "required_input_fields": sorted(
                     field for field, info in input_type.model_fields.items() if info.is_required()
                 ),

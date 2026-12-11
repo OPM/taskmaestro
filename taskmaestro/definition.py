@@ -20,18 +20,22 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 from pydantic.json_schema import GenerateJsonSchema
 
 from taskmaestro.discovery import registered_task_names
 from taskmaestro.exceptions import ConfigLoadError, DefinitionError
 from taskmaestro.introspection import (
     TaskSchemaGenerator,
+    config_default_values,
     describe_workflow,
     describe_yaml_workflow,
     error_payload,
     jsonable,
     task_descriptor,
 )
+from taskmaestro.task import get_input_type
+from taskmaestro.workflow import config_field_adapter
 from taskmaestro.yaml_config import import_class, resolve_task, workflow_imports, yaml_load
 
 SchemaGenerator = type[GenerateJsonSchema]
@@ -465,6 +469,37 @@ def _class_task_id(cls: type[Any], class_ids: dict[type[Any], str]) -> str | Non
         return None
 
 
+def _exported_defaults(workflow: Any, name: str, cls: Any) -> dict[str, Any]:
+    """Return a task's config defaults as input values that reload unchanged.
+
+    Each exported value is read back through its input field type and must give
+    the original value; otherwise saving and reloading the definition would
+    silently change the workflow (e.g. masked secrets, ``Json`` fields).
+    """
+    try:
+        exported = config_default_values(workflow, name)
+    except (TypeError, ValueError) as exc:
+        raise DefinitionError(str(exc), task=name) from exc
+    input_type = get_input_type(cls)
+    for field, value in workflow.get_config_defaults(name).items():
+        adapter = config_field_adapter(input_type, field)
+        try:
+            reloaded = adapter.validate_python((exported[field],))
+        except ValidationError as exc:
+            raise DefinitionError(
+                f"Config default '{name}.{field}' does not reload from its export: {exc}",
+                task=name,
+                field=field,
+            ) from exc
+        if reloaded != adapter.validate_python((value,)):
+            raise DefinitionError(
+                f"Config default '{name}.{field}' reloads from its export to a different value",
+                task=name,
+                field=field,
+            )
+    return exported
+
+
 def definition_from_workflow(
     workflow: Any,
     registered_id: str | None,
@@ -510,7 +545,8 @@ def definition_from_workflow(
             node["when"] = _guard_document(workflow, guard)
             has_dependents.add(guard.ref.task_name)
         definition["nodes"].append(node)
-        definition["inputs"][name] = {}
+        # Config defaults become ordinary input values of the task.
+        definition["inputs"][name] = _exported_defaults(workflow, name, cls)
 
         deps = workflow.get_dependencies(name)
         if deps is None:
