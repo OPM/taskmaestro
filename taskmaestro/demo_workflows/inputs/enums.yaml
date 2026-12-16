@@ -1,0 +1,11 @@
+describe_choices:
+  result_type: STATIC_NATIVE
+  color: red
+  level: 2
+  mode: null
+  tags: [oil, water]
+  colors: [green]
+  levels: [1, 3]
+  files:
+    grid: /data/grid.roff
+    wells: /data/wells

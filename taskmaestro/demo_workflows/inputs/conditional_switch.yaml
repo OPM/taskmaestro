@@ -1,0 +1,6 @@
+# Over 100 kg ships as freight, priority parcels as express, the rest standard.
+load_parcel:
+  parcel_id: P-42
+  weight_kg: 12.5
+  priority: true
+  destination: Bergen

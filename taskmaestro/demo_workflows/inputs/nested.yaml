@@ -1,0 +1,4 @@
+load_text:
+  text: |
+    taskmaestro runs typed task graphs.
+    A nested workflow is one task of its parent.

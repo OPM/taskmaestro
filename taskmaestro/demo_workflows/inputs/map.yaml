@@ -1,0 +1,16 @@
+# build_target runs once per entry of "targets".
+load_project:
+  name: taskmaestro-demo
+  version: 1.0.0
+
+build_targets:
+  targets:
+    linux-x64:
+      operating_system: linux
+      architecture: x86_64
+    windows-x64:
+      operating_system: windows
+      architecture: x86_64
+    macos-arm64:
+      operating_system: macos
+      architecture: arm64
