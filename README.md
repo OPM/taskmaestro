@@ -176,6 +176,39 @@ workflow = (
 
 Named instances can be referenced as string dependencies (`depends_on="well_1"`) or in fan-in dicts.
 
+## Display Names
+
+Task and workflow names are identifiers: they are used for references, input keys and
+result files. An optional `display_name` adds a human-readable label for UIs, Mermaid
+diagrams and the JSON output of the CLI. It is never used to look anything up:
+
+```python
+class LoadWellPath(Task[WellPathInput, WellPath]):
+    display_name = "Load well path"  # class default; not inherited by subclasses
+    ...
+
+
+builder = Workflow.builder("parallel_wells", display_name="Parallel wells")
+builder.task(LoadWellPath, name="well_1", display_name="Load well A")
+```
+
+```yaml
+workflow:
+  name: parallel_wells
+  display_name: Parallel wells
+  tasks:
+    - task: acme.load_well_path
+      name: well_1
+      display_name: Load well A
+```
+
+`Workflow(..., display_name=...)` sets it for linear workflows. A task instance's label is its
+instance `display_name`, then its class `display_name`, then its `name`
+(`workflow.task_display_name(name)`); `workflow.title` is the workflow's `display_name`
+or `name`. A nested workflow task (`as_task()`, `workflow_task()` or a YAML `workflow:`
+entry) uses the inner workflow's `display_name` unless one is given. Empty or blank
+display names are rejected.
+
 ## Per-Task Configuration
 
 `JobConfiguration` provides static config values for individual tasks, merged with upstream outputs at runtime. Declare which fields come from config with `config_fields`:
@@ -635,19 +668,23 @@ without importing plugin modules, or `get_registered_task(name)` and
 `get_registered_workflow(name)` to load one plugin. Duplicate names and invalid plugin
 types raise `PluginLoadError`.
 
-Agents can inspect installed task plugins from the CLI without loading every plugin:
+Agents can inspect installed task plugins from the CLI:
 
 ```bash
 taskmaestro tasks list --json
 taskmaestro tasks describe acme.prepare --json
 ```
 
-`list --json` emits `{"tasks": ["acme.prepare", ...]}` in sorted order; an empty list
-means no task plugins are installed. `describe --json` loads only the named plugin
-and emits its registered `identifier`, task `name`, `timeout_seconds`, and Pydantic
+`list --json` emits `{"tasks": [{"id": "acme.prepare", "display_name": "Prepare"}, ...]}`
+in sorted order; an empty list means no task plugins are installed. `list` loads each
+plugin to read its display name; a plugin that cannot be loaded is still listed, with its
+identifier as display name (output printed while importing goes to stderr).
+`describe --json` loads only the named plugin and emits its registered `identifier`,
+task `name`, `display_name`, `timeout_seconds`, and Pydantic
 `input_schema` / `output_schema` (JSON Schema objects). These commands inspect
 **installed entry points**, not task classes local to a workflow YAML file. Without
-`--json`, `list` prints one identifier per line and `describe` prints indented JSON.
+`--json`, `list` prints one identifier per line, followed by `  (Display name)` when it
+differs from the identifier, and `describe` prints indented JSON.
 For runtime-only Python objects (such as `ObjectModel[rips.EclipseCase]`), schema
 fields include `"not": {}`, `"x-taskmaestro-opaque": true`, and
 `"x-taskmaestro-python-type"`. They cannot be supplied as JSON; wire them from
@@ -830,7 +867,7 @@ graph TD
     build_report -->|AnalysisReport| _end_
 ```
 
-Edges are labeled with data types. Fan-in edges show field names, and field routing edges show `.field: Type`. When a `JobConfiguration` is provided, configured tasks get dashed edges from a `JobConfiguration` node. Switch tasks are drawn as diamonds with dashed, labeled guard edges (see [Conditional Branches](#conditional-branches)).
+The title and node labels use display names (see [Display Names](#display-names)); node ids stay the task names. Edges are labeled with data types. Fan-in edges show field names, and field routing edges show `.field: Type`. When a `JobConfiguration` is provided, configured tasks get dashed edges from a `JobConfiguration` node. Switch tasks are drawn as diamonds with dashed, labeled guard edges (see [Conditional Branches](#conditional-branches)).
 
 ## Error Handling
 
@@ -877,8 +914,9 @@ is a configuration error whose message lists the registered workflows. Input
 files work the same for both kinds, but registered workflows always run with a
 default `Runner` and `ExecutionContext`; their root tasks take input values only
 for declared `config_fields`. `workflow list` prints the registered names (one
-per line, or `{"workflows": [...]}` with `--json`) without importing the
-plugins, so one broken plugin does not break the list. In Python, use
+per line, or `{"workflows": [{"id": ..., "display_name": ...}]}` with `--json`);
+like `tasks list` it loads the plugins, but one broken plugin does not break the
+list. In Python, use
 `load_registered_workflow(name, input_path)`.
 
 By default, `run` prints the final output as JSON and reports errors on stderr;
@@ -919,8 +957,8 @@ application-generated stderr may contain sensitive data.
 
 Inspect a workflow **before its input file is complete** with
 `taskmaestro workflow describe workflow.yaml --json`. The JSON contains the
-workflow name and result task plus topologically ordered task instances. Each
-instance includes its `name`, `python_type`, `depends_on` references (`task` /
+workflow name, `display_name` and result task plus topologically ordered task
+instances. Each instance includes its `name`, `display_name`, `python_type`, `depends_on` references (`task` /
 `field`), `config_fields`, `required_input_fields`, optional `map` configuration,
 and Pydantic input/output schemas. Collection dependencies include their kind
 (`positional` or `keyed`) and member references; flattened members add

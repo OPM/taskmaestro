@@ -109,6 +109,7 @@ class TaskConfig(BaseModel):
     workflow: str | None = None
     workflow_input: str | None = None
     name: str | None = None
+    display_name: str | None = None
     depends_on: str | list[str] | dict[str, Any] | None = None
     config_fields: list[str] | None = None
     map: TaskMapConfig | None = None
@@ -153,6 +154,7 @@ class WorkflowSectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
+    display_name: str | None = None
     result_task: str | None = None
     tasks: list[TaskConfig] = Field(min_length=1)
 
@@ -558,7 +560,14 @@ def _load_workflow_only(
     # 8. Build Workflow. Both linear and DAG configs go through the builder so
     #    that ``name:`` overrides, config_fields and validation behave the same.
     #    In linear mode each task depends on the whole output of the previous one.
-    builder = WorkflowBuilder(config.workflow.name, result_task=result_task_name)
+    try:
+        builder = WorkflowBuilder(
+            config.workflow.name,
+            result_task=result_task_name,
+            display_name=config.workflow.display_name,
+        )
+    except WorkflowDefinitionError as exc:
+        raise ConfigLoadError(f"Workflow validation failed: {exc}") from exc
     previous_registered: str | None = None
     for entry in entries:
         task_config = entry.config
@@ -583,6 +592,7 @@ def _load_workflow_only(
                 builder.add_task(
                     cls,
                     name=instance_name,
+                    display_name=task_config.display_name,
                     config_fields=cfg_fields,
                     mapped_over=mapped_over,
                     when=condition,
@@ -591,6 +601,7 @@ def _load_workflow_only(
                 builder.add_task(
                     cls,
                     name=instance_name,
+                    display_name=task_config.display_name,
                     depends_on=deps.upstream,
                     config_fields=cfg_fields,
                     mapped_over=mapped_over,
@@ -601,6 +612,7 @@ def _load_workflow_only(
                 builder.add_task(
                     cls,
                     name=instance_name,
+                    display_name=task_config.display_name,
                     depends_on=resolved_dep,
                     config_fields=cfg_fields,
                     mapped_over=mapped_over,
@@ -617,6 +629,7 @@ def _load_workflow_only(
                 builder.add_task(
                     cls,
                     name=instance_name,
+                    display_name=task_config.display_name,
                     depends_on=(resolved_dep, field_name),
                     config_fields=cfg_fields,
                     mapped_over=mapped_over,
@@ -661,6 +674,7 @@ def _load_workflow_only(
                 builder.add_task(
                     cls,
                     name=instance_name,
+                    display_name=task_config.display_name,
                     depends_on=fan_in,
                     config_fields=cfg_fields,
                     mapped_over=mapped_over,

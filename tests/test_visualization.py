@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from pydantic import BaseModel
 
 from taskmaestro import ExecutionContext, ObjectModel, Task, Workflow, to_mermaid
@@ -511,3 +512,52 @@ class TestWorkflowTaskSubgraph:
 
         # Outer end edge from inner result
         assert "chain_task__stringify -->|StringOutput| _end_" in result
+
+
+class TestDisplayNames:
+    def test_title_and_node_labels_use_display_names(self) -> None:
+        from tests.conftest import AddOne, Double
+
+        wf = (
+            Workflow.builder("wf", display_name="My: flow")
+            .add_task(AddOne, display_name='Add "one" <fast>')
+            .add_task(Double, depends_on=AddOne)
+            .build()
+        )
+        result = to_mermaid(wf)
+
+        assert result.startswith('---\ntitle: "My: flow"\n---\n')
+        assert 'add_one["Add #quot;one#quot; #lt;fast#gt;"]' in result
+        assert 'double["double"]' in result
+        assert "_start_ -->|NumberInput| add_one" in result
+
+    def test_plain_display_name_title_is_not_quoted(self) -> None:
+        from tests.conftest import AddOne
+
+        wf = Workflow("wf", [AddOne], display_name="Text analysis (v2)")
+        assert to_mermaid(wf).startswith("---\ntitle: Text analysis (v2)\n---\n")
+
+    @pytest.mark.parametrize("title", ["- foo", "-", "null", "true", "yes", "123", "1.5"])
+    def test_title_yaml_special_values_are_quoted(self, title: str) -> None:
+        import yaml
+
+        from tests.conftest import AddOne
+
+        wf = Workflow("wf", [AddOne], display_name=title)
+        front_matter = to_mermaid(wf).split("---\n")[1]
+        assert yaml.safe_load(front_matter) == {"title": title}
+
+    def test_subgraph_and_inner_nodes_use_display_names(self) -> None:
+        from tests.conftest import AddOne, Double
+
+        inner = (
+            Workflow.builder("inner", display_name="Inner flow")
+            .add_task(AddOne, display_name="Increment")
+            .add_task(Double, depends_on=AddOne)
+            .build()
+        )
+        outer = Workflow.builder("outer").add_task(inner.as_task(name="wrapped")).build()
+        result = to_mermaid(outer)
+
+        assert 'subgraph wrapped["Inner flow"]' in result
+        assert 'wrapped__add_one["Increment"]' in result

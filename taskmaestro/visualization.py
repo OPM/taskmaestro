@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 from typing import TYPE_CHECKING, Any, get_args, get_origin
+
+import yaml
 
 from taskmaestro.conditions import BRANCH_FIELD, Guard, plain_label
 from taskmaestro.dependencies import CollectionRef, FirstOfRef, OutputRef
@@ -89,6 +93,26 @@ def _guard_label(workflow: Workflow, guard: Guard) -> str:
     if len(guard.values) == 1:
         return f"{field} = {_label_text(guard.values[0])}"
     return f"{field} in {' / '.join(_label_text(value) for value in guard.values)}"
+
+
+def _label(text: str) -> str:
+    """Escape free text for use inside a quoted Mermaid label."""
+    return text.replace('"', "#quot;").replace("<", "#lt;").replace(">", "#gt;")
+
+
+def _title(text: str) -> str:
+    """Render a diagram title as a YAML front-matter value, quoting when needed.
+
+    Plain text is kept unquoted only if YAML reads it back as the same string;
+    otherwise (e.g. ``- foo``, ``null``, ``true``, ``123``) it is JSON-quoted.
+    """
+    if re.fullmatch(r"[\w.\-/()]+(?: [\w.\-/()]+)*", text):
+        try:
+            if yaml.safe_load(f"title: {text}") == {"title": text}:
+                return text
+        except yaml.YAMLError:
+            pass
+    return json.dumps(text, ensure_ascii=False)
 
 
 def _node_line(workflow: Workflow, task_name: str, node_id: str, label: str) -> str:
@@ -206,7 +230,7 @@ def to_mermaid(
     Tasks created via ``workflow_task`` are expanded into Mermaid subgraphs
     showing the inner workflow's structure.
     """
-    lines: list[str] = ["---", f"title: {workflow.name}", "---", "graph TD"]
+    lines: list[str] = ["---", f"title: {_title(workflow.title)}", "---", "graph TD"]
 
     tasks = workflow.topological_order()
     task_by_name: dict[str, type] = {name: cls for name, cls in tasks}
@@ -263,12 +287,14 @@ def to_mermaid(
             inner_task_by_name: dict[str, type] = {n: c for n, c in inner_tasks}
             inner_configured = {n for n, _c in inner_tasks if inner_wf.get_config_fields(n)}
 
-            lines.append(f'    subgraph {task_name}["{task_name}"]')
+            subgraph_label = _label(workflow.task_display_name(task_name))
+            lines.append(f'    subgraph {task_name}["{subgraph_label}"]')
 
             # Inner node definitions
             for iname, _icls in inner_tasks:
                 prefixed = f"{task_name}__{iname}"
-                lines.append(f"        {_node_line(inner_wf, iname, prefixed, iname)}")
+                inner_label = _label(inner_wf.task_display_name(iname))
+                lines.append(f"        {_node_line(inner_wf, iname, prefixed, inner_label)}")
 
             # Inner edges (skip start/end — handled by outer redirects)
             inner_source_redirect: dict[str, str] = {
@@ -293,9 +319,9 @@ def to_mermaid(
             lines.append("    end")
         else:
             task_map = workflow.get_task_map(task_name)
-            label = (
-                f"{task_name}<br/>map over: {task_map.over}" if task_map is not None else task_name
-            )
+            label = _label(workflow.task_display_name(task_name))
+            if task_map is not None:
+                label = f"{label}<br/>map over: {task_map.over}"
             lines.append(f"    {_node_line(workflow, task_name, task_name, label)}")
 
     # Outer edge definitions

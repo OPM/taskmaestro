@@ -21,7 +21,7 @@ mypy taskmaestro               # type check (strict mode)
 |---|---|
 | `taskmaestro/exceptions.py` | Exception hierarchy (no internal deps) |
 | `taskmaestro/context.py` | `ExecutionContext` with correlation ID, logger, scratch dir, service registry |
-| `taskmaestro/task.py` | `Task[I, O]` ABC, type introspection (`get_input_type`, `get_output_type`) |
+| `taskmaestro/task.py` | `Task[I, O]` ABC, type introspection (`get_input_type`, `get_output_type`), optional per-class `display_name` (not inherited) |
 | `taskmaestro/workflow.py` | `Workflow` (linear + DAG), `WorkflowBuilder`, validation (cycles, types, fan-in) |
 | `taskmaestro/dependencies.py`, `taskmaestro/mapping.py` | Task handles (incl. guard sugar `on`/`otherwise`/`if_true`/`if_false`), output references, `collect()`, `first_of()`, mapped-task configuration |
 | `taskmaestro/conditions.py` | `SwitchTask[I, L]`/`ConditionTask[I]` (label in a `Branch` output), `Condition` (unresolved `when=`), `Guard` (resolved), `when()`, `ContextFlag` (condition on a context value; `Runner.run` checks configured keys are registered before running) |
@@ -50,6 +50,7 @@ mypy taskmaestro               # type check (strict mode)
 - **Conditional branches**: a `when=` guard is a control edge (ordering + predicate, no data); guard sources count as upstreams for topo order, cycles and sinks. A task that is not run gets `TaskStatus.SKIPPED` + `skip_reason` and `on_task_skip(job, task_name, reason)` (no `task_start`). Skips propagate through plain deps; `collect()` drops skipped members; `first_of` takes the first member that ran; a skipped result task fails the job with `ResultTaskSkippedError`. Every switch label needs an `on()` or `otherwise()`
 - **Script tasks**: `inputs` is `dict[str, Any]`, wired with a keyed `collect`; subprocesses only (no in-process mode). Relative paths resolve against the process CWD. Failures raise `ScriptError` (a `TaskExecutionError`)
 - **Collection flattening**: validation assigns each `collect` member a mode stored in `CollectionRef.member_modes`. An element-type match is an `item` (this check runs first). Otherwise a member producing `list[T]` (list collections only) or `dict[str, T]` is spread into the collection. A bare mapped task is rewritten to `(task, "root")`. Duplicate keys in a keyed merge raise `CollectionKeyConflictError` at runtime
+- **Display names**: `display_name` is a cosmetic label on task classes, task instances (`add_task(display_name=)`, YAML) and workflows; resolution is instance → class → `name` (`Workflow.task_display_name`, `Workflow.title`). It is never used for references, input keys or result files. Introspection/CLI JSON report resolved values; definitions keep only explicit values (`null` when unset)
 - **Validation order**: unique names → references → acyclic (DFS) → task maps → guards (incl. switch label coverage) → type chain (incl. `first_of`) → result task detection
 
 ## Testing Conventions

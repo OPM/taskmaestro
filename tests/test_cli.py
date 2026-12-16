@@ -424,10 +424,12 @@ def test_workflow_describe_without_input(
     assert captured.err == ""
     description = json.loads(captured.out)
     assert description["workflow"] == "cli_test"
+    assert description["display_name"] == "cli_test"
     assert description["result_task"] == "increment"
     assert len(description["tasks"]) == 1
     task = description["tasks"][0]
     assert task["name"] == "increment"
+    assert task["display_name"] == "increment"
     assert task["python_type"] == "pipeline.Increment"
     assert task["depends_on"] is None
     assert task["required_input_fields"] == ["value"]
@@ -687,7 +689,7 @@ def test_workflow_describe_fan_in_collections_and_mapping(
     }
 
 
-def test_tasks_list_does_not_import_plugins(
+def test_tasks_list_reports_display_names_and_tolerates_broken_plugins(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     entries = [
@@ -695,13 +697,22 @@ def test_tasks_list_does_not_import_plugins(
         EntryPoint(
             name="a.valid", value="tests.test_discovery:ExampleTask", group="taskmaestro.tasks"
         ),
+        EntryPoint(
+            name="m.labeled", value="tests.test_workflow:LabeledAddOne", group="taskmaestro.tasks"
+        ),
     ]
     monkeypatch.setattr("taskmaestro.discovery.entry_points", lambda *, group: entries)
 
     assert main(["tasks", "list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"tasks": ["a.valid", "z.broken"]}
+    assert json.loads(capsys.readouterr().out) == {
+        "tasks": [
+            {"id": "a.valid", "display_name": "ExampleTask"},
+            {"id": "m.labeled", "display_name": "Add One"},
+            {"id": "z.broken", "display_name": "z.broken"},
+        ]
+    }
     assert main(["tasks", "list"]) == 0
-    assert capsys.readouterr().out == "a.valid\nz.broken\n"
+    assert capsys.readouterr().out == "a.valid  (ExampleTask)\nm.labeled  (Add One)\nz.broken\n"
 
 
 def test_tasks_list_rejects_duplicate_identifiers(
@@ -734,6 +745,7 @@ def test_tasks_describe_json(
     description = json.loads(capsys.readouterr().out)
     assert description["identifier"] == "example.increment"
     assert description["name"] == "ExampleTask"
+    assert description["display_name"] == "ExampleTask"
     assert description["timeout_seconds"] is None
     assert description["input_schema"]["properties"]["value"]["type"] == "integer"
     assert description["input_schema"]["required"] == ["value"]
@@ -816,7 +828,9 @@ def test_tasks_describe_broken_plugin(
     monkeypatch.setattr("taskmaestro.discovery.entry_points", lambda *, group: entries)
 
     assert main(["tasks", "list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"tasks": ["broken"]}
+    assert json.loads(capsys.readouterr().out) == {
+        "tasks": [{"id": "broken", "display_name": "broken"}]
+    }
     assert main(["tasks", "describe", "broken", "--json"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -839,7 +853,9 @@ def test_python_dash_m_exit_code(tmp_path: Path) -> None:
 
 
 configured_workflow = (
-    Workflow.builder("example").add_task(ExampleTask, config_fields=["value"]).build()
+    Workflow.builder("example", display_name="Example flow")
+    .add_task(ExampleTask, config_fields=["value"], display_name="Increment")
+    .build()
 )
 
 
@@ -867,9 +883,14 @@ def _example_input(tmp_path: Path, text: str = "ExampleTask:\n  value: 4\n") -> 
 
 def test_workflow_list(registered_workflows: None, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["workflow", "list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"workflows": ["broken", "example"]}
+    assert json.loads(capsys.readouterr().out) == {
+        "workflows": [
+            {"id": "broken", "display_name": "broken"},
+            {"id": "example", "display_name": "Example flow"},
+        ]
+    }
     assert main(["workflow", "list"]) == 0
-    assert capsys.readouterr().out == "broken\nexample\n"
+    assert capsys.readouterr().out == "broken\nexample  (Example flow)\n"
 
 
 def test_workflow_list_empty(
@@ -905,6 +926,8 @@ def test_registered_workflow_describe(
     description = json.loads(capsys.readouterr().out)
     assert description["workflow"] == "example"
     assert description["source"] == {"kind": "entry_point", "name": "example"}
+    assert description["display_name"] == "Example flow"
+    assert description["tasks"][0]["display_name"] == "Increment"
     assert description["tasks"][0]["config_values"] is None
 
     input_path = _example_input(tmp_path, "ExampleTask:\n")

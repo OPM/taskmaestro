@@ -6,7 +6,7 @@ import argparse
 import json
 import logging
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerati
 
 from taskmaestro.discovery import (
     get_registered_task,
+    get_registered_workflow,
     registered_task_names,
     registered_workflow_names,
 )
@@ -33,7 +34,8 @@ from taskmaestro.introspection import (
     jsonable,
 )
 from taskmaestro.job import JobStatus
-from taskmaestro.task import get_input_type, get_output_type
+from taskmaestro.task import get_input_type, get_output_type, task_display_name
+from taskmaestro.workflow import Workflow
 from taskmaestro.yaml_config import (
     LoadedWorkflow,
     load_registered_workflow,
@@ -160,21 +162,44 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
-def _tasks_list(args: argparse.Namespace) -> int:
-    names = sorted(registered_task_names())
-    if args.json:
-        print(json.dumps({"tasks": names}))
+def _listing(names: set[str], load: Callable[[str], Any], key: str, as_json: bool) -> None:
+    """Print registered identifiers with their display names.
+
+    Loading imports the plugin packages; their stdout output goes to stderr. An
+    entry point that cannot be loaded is listed with its identifier as display name.
+    """
+    items: list[dict[str, str]] = []
+    with redirect_stdout(sys.stderr):
+        for identifier in sorted(names):
+            try:
+                display_name = _display_name(load(identifier))
+            except PluginLoadError:
+                display_name = identifier
+            items.append({"id": identifier, "display_name": display_name})
+    if as_json:
+        print(json.dumps({key: items}))
     else:
-        print("\n".join(names))
+        print(
+            "\n".join(
+                item["id"]
+                if item["display_name"] == item["id"]
+                else f"{item['id']}  ({item['display_name']})"
+                for item in items
+            )
+        )
+
+
+def _display_name(value: Any) -> str:
+    return value.title if isinstance(value, Workflow) else task_display_name(value)
+
+
+def _tasks_list(args: argparse.Namespace) -> int:
+    _listing(registered_task_names(), get_registered_task, "tasks", args.json)
     return 0
 
 
 def _workflow_list(args: argparse.Namespace) -> int:
-    names = sorted(registered_workflow_names())
-    if args.json:
-        print(json.dumps({"workflows": names}))
-    else:
-        print("\n".join(names))
+    _listing(registered_workflow_names(), get_registered_workflow, "workflows", args.json)
     return 0
 
 
@@ -196,6 +221,7 @@ def _tasks_describe(args: argparse.Namespace) -> int:
         description = {
             "identifier": args.name,
             "name": task.name,
+            "display_name": task_display_name(task),
             "timeout_seconds": task.timeout_seconds,
             "input_schema": input_type.model_json_schema(schema_generator=_TaskSchemaGenerator),
             "output_schema": output_type.model_json_schema(schema_generator=_TaskSchemaGenerator),

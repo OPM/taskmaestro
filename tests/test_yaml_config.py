@@ -2130,3 +2130,51 @@ workflow:
         in_path = self._write_yaml(tmp_path / "input.yaml", "{}\n")
         with pytest.raises(ConfigLoadError, match="Input YAML file must contain a mapping"):
             load_workflow_from_yaml(outer_path, in_path)
+
+
+class TestYamlDisplayNames:
+    def test_workflow_and_task_display_names(self, tmp_path: Path) -> None:
+        inner = tmp_path / "inner.yaml"
+        inner.write_text(
+            "workflow:\n  name: inner\n  display_name: Inner Flow\n"
+            "  tasks:\n    - task: tests.conftest.Double\n"
+        )
+        outer = tmp_path / "outer.yaml"
+        outer.write_text(
+            """\
+workflow:
+  name: outer
+  display_name: "Outer: flow"
+  tasks:
+    - task: tests.conftest.AddOne
+      display_name: Add one
+      config_fields: [value]
+    - workflow: inner.yaml
+      name: inner
+      depends_on: tests.conftest.AddOne
+    - workflow: inner.yaml
+      name: again
+      display_name: Inner again
+      depends_on: inner
+"""
+        )
+        inputs = tmp_path / "input.yaml"
+        inputs.write_text("add_one: {value: 1}\n")
+
+        workflow = load_workflow_from_yaml(outer, inputs).workflow
+
+        assert workflow.title == "Outer: flow"
+        assert workflow.task_display_name("add_one") == "Add one"
+        assert workflow.task_display_name("inner") == "Inner Flow"
+        assert workflow.task_display_name("again") == "Inner again"
+
+    def test_blank_display_name_is_a_config_error(self, tmp_path: Path) -> None:
+        path = tmp_path / "workflow.yaml"
+        path.write_text(
+            "workflow:\n  name: wf\n  display_name: ' '\n"
+            "  tasks:\n    - task: tests.conftest.AddOne\n"
+        )
+        inputs = tmp_path / "input.yaml"
+        inputs.write_text("{}\n")
+        with pytest.raises(ConfigLoadError, match="display_name"):
+            load_workflow_from_yaml(path, inputs)

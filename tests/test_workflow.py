@@ -1188,3 +1188,65 @@ class TestConfigFields:
         """get_config_fields returns empty set for unknown task."""
         wf = Workflow(name="empty")
         assert wf.get_config_fields("nonexistent") == set()
+
+
+class LabeledAddOne(Task[NumberInput, NumberOutput]):
+    name = "labeled_add_one"
+    display_name = "Add One"
+
+    def run(self, input: NumberInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=input.value + 1)
+
+
+class LabeledAddOneChild(LabeledAddOne):
+    pass
+
+
+class TestDisplayNames:
+    def test_instance_overrides_class_which_overrides_name(self) -> None:
+        builder = Workflow.builder("wf", display_name="My Workflow", result_task="double")
+        builder.add_task(LabeledAddOne, config_fields=["value"])
+        builder.add_task(LabeledAddOne, name="second", display_name="Second step")
+        builder.add_task(Double, depends_on="second")
+        wf = builder.build()
+
+        assert wf.title == "My Workflow"
+        assert wf.task_display_name("labeled_add_one") == "Add One"
+        assert wf.task_display_name("second") == "Second step"
+        assert wf.task_display_name("double") == "double"
+        assert wf.instance_display_name("labeled_add_one") is None
+        assert wf.instance_display_name("second") == "Second step"
+
+    def test_title_falls_back_to_name(self) -> None:
+        wf = Workflow("plain", [AddOne], display_name=None)
+        assert wf.title == "plain"
+        assert Workflow("linear", [AddOne], display_name="Linear").title == "Linear"
+
+    def test_class_display_name_is_not_inherited(self) -> None:
+        assert LabeledAddOneChild.display_name is None
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_blank_display_names_are_rejected(self, value: str) -> None:
+        with pytest.raises(WorkflowDefinitionError, match="display_name"):
+            Workflow.builder("wf", display_name=value)
+        with pytest.raises(WorkflowDefinitionError, match="display_name"):
+            Workflow.builder("wf").add_task(AddOne, display_name=value)
+        with pytest.raises(WorkflowDefinitionError, match="display_name"):
+
+            class Blank(AddOne):
+                display_name = value
+
+    def test_built_workflow_is_unaffected_by_later_builder_changes(self) -> None:
+        builder = Workflow.builder("wf", result_task="add_one")
+        builder.add_task(AddOne, display_name="First")
+        first = builder.build()
+        builder.add_task(Double, display_name="Later", depends_on="add_one")
+        assert first.task_display_name("add_one") == "First"
+        assert "double" not in first._display_names
+
+    def test_nested_workflow_task_inherits_or_overrides_display_name(self) -> None:
+        inner = Workflow("inner", [AddOne], display_name="Inner Flow")
+        assert inner.as_task().display_name == "Inner Flow"
+        assert inner.as_task(display_name="Override").display_name == "Override"
+        outer = Workflow.builder("outer").add_task(inner.as_task()).build()
+        assert outer.task_display_name("inner") == "Inner Flow"

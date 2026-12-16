@@ -33,6 +33,7 @@ def workflow_task(
     workflow: Workflow,
     *,
     name: str | None = None,
+    display_name: str | None = None,
     job_configuration: JobConfiguration | None = None,
 ) -> type[Task[Any, Any]]:
     """Create a Task subclass that wraps an entire workflow as a single task.
@@ -45,6 +46,8 @@ def workflow_task(
     Args:
         workflow: The inner Workflow to wrap.
         name: Optional name override; defaults to workflow.name.
+        display_name: Optional display name override; defaults to
+            workflow.display_name.
         job_configuration: Optional JobConfiguration for inner tasks with config_fields.
 
     Returns:
@@ -101,12 +104,14 @@ def workflow_task(
     output_type = workflow.get_output_annotation(workflow.result_task_name)
 
     resolved_name = name if name is not None else workflow.name
+    resolved_display_name = display_name if display_name is not None else workflow.display_name
     inner_wf = workflow
     inner_jc = job_configuration
     _all_configured = all_roots_configured
 
     class _WorkflowTask(Task[input_type, output_type]):  # type: ignore[valid-type]
         name = resolved_name
+        display_name = resolved_display_name
         _inner_workflow = inner_wf
         _inner_job_configuration = inner_jc
 
