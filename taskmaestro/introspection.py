@@ -27,7 +27,7 @@ from taskmaestro.conditions import Guard, plain_label
 from taskmaestro.dependencies import CollectionRef, FirstOfRef, OutputRef
 from taskmaestro.exceptions import ConfigLoadError, WorkflowDefinitionError
 from taskmaestro.job import EmptyConfig, Job, JobConfiguration
-from taskmaestro.task import get_input_type, get_output_type
+from taskmaestro.task import get_input_type, get_output_type, task_display_name
 from taskmaestro.workflow import Workflow, config_field_adapter
 from taskmaestro.yaml_config import (
     load_input_configuration,
@@ -351,6 +351,7 @@ def task_descriptor(
     return {
         "id": task_id,
         "name": getattr(task, "name", task.__name__),
+        "display_name": task_display_name(task),
         "python_type": python_type_name(task),
         "description": inspect.getdoc(task) or "",
         "timeout_seconds": getattr(task, "timeout_seconds", None),
@@ -404,6 +405,7 @@ def describe_workflow(
         tasks.append(
             {
                 "name": name,
+                "display_name": workflow.task_display_name(name),
                 "python_type": python_type_name(task),
                 "depends_on": dependency_spec(workflow.get_dependencies(name)),
                 "config_fields": sorted(workflow.get_config_fields(name)),
@@ -425,4 +427,9 @@ def describe_workflow(
                 "output_schema": model_json_schema(output_type, schema_generator),
             }
         )
-    return {"workflow": workflow.name, "result_task": workflow.result_task_name, "tasks": tasks}
+    return {
+        "workflow": workflow.name,
+        "display_name": workflow.title,
+        "result_task": workflow.result_task_name,
+        "tasks": tasks,
+    }

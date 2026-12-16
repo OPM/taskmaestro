@@ -43,7 +43,12 @@ from taskmaestro.exceptions import (
     WorkflowDefinitionError,
 )
 from taskmaestro.mapping import MappedOutput, TaskMap
-from taskmaestro.task import Task, get_input_type, get_output_type
+from taskmaestro.task import (
+    Task,
+    check_display_name,
+    get_input_type,
+    get_output_type,
+)
 
 O = TypeVar("O", bound=BaseModel)
 
@@ -214,13 +219,18 @@ class Workflow:
         tasks: list[type[Task[Any, Any]]] | None = None,
         *,
         result_task: type[Task[Any, Any]] | None = None,
+        display_name: str | None = None,
     ) -> None:
         """Linear shorthand: auto-chain tasks[0] -> tasks[1] -> ... -> tasks[N].
 
-        For DAG construction, use Workflow.builder() instead.
+        ``display_name`` is an optional human-readable label; ``name`` remains
+        the identifier. For DAG construction, use Workflow.builder() instead.
         """
+        check_display_name(display_name, f"workflow '{name}'")
         self.name = name
+        self.display_name = display_name
         self._tasks: dict[str, type[Task[Any, Any]]] = {}
+        self._display_names: dict[str, str] = {}
         self._dependencies: dict[str, StoredDeps] = {}
         self._config_fields: dict[str, set[str]] = {}
         self._config_defaults: dict[str, dict[str, Any]] = {}
@@ -254,9 +264,10 @@ class Workflow:
         name: str,
         *,
         result_task: type[Task[Any, Any]] | str | None = None,
+        display_name: str | None = None,
     ) -> WorkflowBuilder:
         """Return a builder for DAG construction."""
-        return WorkflowBuilder(name, result_task=result_task)
+        return WorkflowBuilder(name, result_task=result_task, display_name=display_name)
 
     def run(
         self,
@@ -324,6 +335,23 @@ class Workflow:
         if self._result_task_name is None:
             raise WorkflowDefinitionError("No result task set")
         return self._result_task_name
+
+    @property
+    def title(self) -> str:
+        """The workflow's display name, falling back to its name."""
+        return self.display_name or self.name
+
+    def task_display_name(self, task_name: str) -> str:
+        """Return a task's display name: instance override, then class, then name."""
+        override = self._display_names.get(task_name)
+        if override is not None:
+            return override
+        task_cls = self._tasks[task_name]
+        return task_cls.display_name or task_name
+
+    def instance_display_name(self, task_name: str) -> str | None:
+        """Return the display name set for this task instance, if any."""
+        return self._display_names.get(task_name)
 
     def get_dependencies(self, task_name: str) -> StoredDeps:
         """Return the dependency spec for a task."""
@@ -1074,6 +1102,7 @@ class Workflow:
         self,
         *,
         name: str | None = None,
+        display_name: str | None = None,
         job_configuration: JobConfiguration | None = None,
     ) -> type[Task[Any, Any]]:
         """Wrap this workflow as a task for composition in another workflow.
@@ -1081,10 +1110,13 @@ class Workflow:
         The task input is inferred from the sole unconfigured root task and its
         output from this workflow's result task. If every root is configured,
         pass ``job_configuration`` and the generated task accepts ``EmptyConfig``.
+        The task's ``display_name`` defaults to this workflow's ``display_name``.
         """
         from taskmaestro.workflow_task import workflow_task
 
-        return workflow_task(self, name=name, job_configuration=job_configuration)
+        return workflow_task(
+            self, name=name, display_name=display_name, job_configuration=job_configuration
+        )
 
     def to_mermaid(self, *, job_configuration: JobConfiguration | None = None) -> str:
         """Return a Mermaid diagram string for this workflow."""
@@ -1108,10 +1140,14 @@ class WorkflowBuilder:
         name: str,
         *,
         result_task: type[Task[Any, Any]] | str | None = None,
+        display_name: str | None = None,
     ) -> None:
+        check_display_name(display_name, f"workflow '{name}'")
         self._workflow = Workflow.__new__(Workflow)
         self._workflow.name = name
+        self._workflow.display_name = display_name
         self._workflow._tasks = {}
+        self._workflow._display_names = {}
         self._workflow._dependencies = {}
         self._workflow._config_fields = {}
         self._workflow._config_defaults = {}
@@ -1195,6 +1231,7 @@ class WorkflowBuilder:
         task_cls: type[Task[Any, Any]],
         *,
         name: str | None = None,
+        display_name: str | None = None,
         depends_on: (
             OutputReference
             | Mapping[str, OutputReference | CollectionDependency | FirstOfDependency]
@@ -1209,6 +1246,8 @@ class WorkflowBuilder:
 
         ``name`` optionally overrides the task class's default name,
         allowing the same class to appear multiple times with different names.
+        ``display_name`` optionally overrides the class's human-readable label
+        for this instance; it is never used to reference the task.
 
         ``depends_on`` accepts:
         - ``None`` — root task (no upstream)
@@ -1234,6 +1273,7 @@ class WorkflowBuilder:
         task_name = name if name is not None else task_cls.name
         if task_name in wf._tasks:
             raise WorkflowDefinitionError(f"Duplicate task name '{task_name}'")
+        check_display_name(display_name, f"task '{task_name}'")
         if isinstance(depends_on, FirstOfDependency):
             raise WorkflowDefinitionError(
                 f"first_of() for task '{task_name}' must be assigned to a named input field"
@@ -1244,6 +1284,8 @@ class WorkflowBuilder:
                 "switch.on(...) or when(...)"
             )
         wf._tasks[task_name] = task_cls
+        if display_name is not None:
+            wf._display_names[task_name] = display_name
 
         if depends_on is None:
             wf._dependencies[task_name] = None
@@ -1301,6 +1343,7 @@ class WorkflowBuilder:
         task_cls: type[Task[Any, O]],
         *,
         name: str | None = None,
+        display_name: str | None = None,
         depends_on: (
             OutputReference
             | Mapping[str, OutputReference | CollectionDependency | FirstOfDependency]
@@ -1337,6 +1380,7 @@ class WorkflowBuilder:
         self.add_task(
             task_cls,
             name=name,
+            display_name=display_name,
             depends_on=depends_on,
             config_fields=config_fields,
             config_defaults=config_defaults,
@@ -1356,6 +1400,7 @@ class WorkflowBuilder:
         value_as: str,
         error_mode: Literal["fail_fast", "collect_all"] = "fail_fast",
         name: str | None = None,
+        display_name: str | None = None,
         depends_on: (
             OutputReference
             | Mapping[str, OutputReference | CollectionDependency | FirstOfDependency]
@@ -1370,6 +1415,7 @@ class WorkflowBuilder:
         handle = self.task(
             task_cls,
             name=name,
+            display_name=display_name,
             depends_on=depends_on,
             config_fields=config_fields,
             config_defaults=config_defaults,
@@ -1399,7 +1445,9 @@ class WorkflowBuilder:
         source = self._workflow
         workflow = Workflow.__new__(Workflow)
         workflow.name = source.name
+        workflow.display_name = source.display_name
         workflow._tasks = dict(source._tasks)
+        workflow._display_names = dict(source._display_names)
         # Fan-in dicts are copied because validation may rewrite their entries.
         workflow._dependencies = {
             name: dict(deps) if isinstance(deps, dict) else deps

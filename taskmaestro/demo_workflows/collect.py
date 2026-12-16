@@ -42,6 +42,7 @@ class Verdict(BaseModel):
 
 class LoadPackage(Task[PackageInput, Package]):
     name = "load_package"
+    display_name = "Load package"
 
     def run(self, input: PackageInput, ctx: ExecutionContext) -> Package:
         return Package(**input.model_dump())
@@ -56,6 +57,7 @@ def _check(package: Package, marker: str, ok: str, bad: str) -> CheckResult:
 
 class RunTests(Task[Package, CheckResult]):
     name = "run_tests"
+    display_name = "Run tests"
 
     def run(self, input: Package, ctx: ExecutionContext) -> CheckResult:
         return _check(input, "FAIL_TEST", "All tests passed", "Test failures in")
@@ -63,6 +65,7 @@ class RunTests(Task[Package, CheckResult]):
 
 class RunLint(Task[Package, CheckResult]):
     name = "run_lint"
+    display_name = "Run linter"
 
     def run(self, input: Package, ctx: ExecutionContext) -> CheckResult:
         return _check(input, "\t", "No lint errors", "Tabs found in")
@@ -70,6 +73,7 @@ class RunLint(Task[Package, CheckResult]):
 
 class CheckTypes(Task[Package, CheckResult]):
     name = "check_types"
+    display_name = "Check types"
 
     def run(self, input: Package, ctx: ExecutionContext) -> CheckResult:
         return _check(input, "# type: ignore", "Type checks passed", "Unchecked types in")
@@ -77,6 +81,7 @@ class CheckTypes(Task[Package, CheckResult]):
 
 class ValidateRelease(Task[ValidateInput, Verdict]):
     name = "validate_release"
+    display_name = "Validate release"
 
     def run(self, input: ValidateInput, ctx: ExecutionContext) -> Verdict:
         return Verdict(
@@ -87,7 +92,7 @@ class ValidateRelease(Task[ValidateInput, Verdict]):
 
 
 def _build() -> Workflow:
-    builder = Workflow.builder("demo_collect")
+    builder = Workflow.builder("demo_collect", display_name="Release checks")
     package = builder.task(LoadPackage, config_fields=["name", "version", "files"])
     tests = builder.task(RunTests, depends_on=package)
     lint = builder.task(RunLint, depends_on=package)

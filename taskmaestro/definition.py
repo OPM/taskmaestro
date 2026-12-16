@@ -75,10 +75,11 @@ def _map_json(task_map: Any) -> dict[str, Any]:
     }
 
 
-def _empty_definition(name: str) -> dict[str, Any]:
+def _empty_definition(name: str, display_name: str | None = None) -> dict[str, Any]:
     return {
         "format": DEFINITION_FORMAT,
         "name": name,
+        "display_name": display_name,
         "result_task": None,
         "editable": True,
         "readonly_reasons": [],
@@ -129,6 +130,10 @@ def _is_identifier(name: Any) -> bool:
     return isinstance(name, str) and name.isidentifier()
 
 
+def _is_display_name(display_name: Any) -> bool:
+    return display_name is None or (isinstance(display_name, str) and bool(display_name.strip()))
+
+
 # --- Loading YAML ---
 
 
@@ -174,7 +179,12 @@ def _load_nodes(
     resolver = TaskResolver()
     candidates: dict[str, set[str]] = {}
     for entry in config.workflow.tasks:
-        node: dict[str, Any] = {"name": "", "task": entry.task, "config_fields": []}
+        node: dict[str, Any] = {
+            "name": "",
+            "display_name": entry.display_name,
+            "task": entry.task,
+            "config_fields": [],
+        }
         if entry.workflow:
             key = entry.workflow
             name = entry.name or _inner_workflow_name(base_dir, entry.workflow)
@@ -423,7 +433,7 @@ def load_definition(
     except ValidationError as exc:
         raise DefinitionError(f"YAML schema validation error: {exc}") from exc
 
-    definition = _empty_definition(config.workflow.name)
+    definition = _empty_definition(config.workflow.name, config.workflow.display_name)
     definition["source"] = {
         "workflow_yaml": str(workflow_path),
         "input_yaml": str(input_path) if input_path.exists() else None,
@@ -514,7 +524,7 @@ def definition_from_workflow(
     """
     from taskmaestro.dependencies import CollectionRef, FirstOfRef
 
-    definition = _empty_definition(workflow.name)
+    definition = _empty_definition(workflow.name, workflow.display_name)
     definition["source"]["registered_id"] = registered_id
     reasons = definition["readonly_reasons"]
 
@@ -522,6 +532,7 @@ def definition_from_workflow(
     for name, cls in workflow.topological_order():
         node: dict[str, Any] = {
             "name": name,
+            "display_name": workflow.instance_display_name(name),
             "task": None,
             "config_fields": sorted(workflow.get_config_fields(name)),
         }
@@ -672,6 +683,8 @@ def _check_saveable(definition: dict[str, Any]) -> None:
         raise DefinitionError(f"The workflow is read-only and cannot be saved: {reasons}")
     if not _is_identifier(definition.get("name", "")):
         raise DefinitionError(f"Invalid workflow name '{definition.get('name', '')}'")
+    if not _is_display_name(definition.get("display_name")):
+        raise DefinitionError(f"Invalid workflow display name {definition.get('display_name')!r}")
     nodes = definition.get("nodes", [])
     if not nodes:
         raise DefinitionError("The workflow has no tasks")
@@ -682,6 +695,10 @@ def _check_saveable(definition: dict[str, Any]) -> None:
             raise DefinitionError(f"Invalid task name '{name}'", task=name)
         if name in names:
             raise DefinitionError(f"Duplicate task name '{name}'", task=name)
+        if not _is_display_name(node.get("display_name")):
+            raise DefinitionError(
+                f"Invalid display name {node.get('display_name')!r} for task '{name}'", task=name
+            )
         if not node.get("task"):
             raise DefinitionError(f"Task '{name}' has no task type", task=name)
         names.add(name)
@@ -854,6 +871,8 @@ def workflow_document(definition: dict[str, Any]) -> dict[str, Any]:
     tasks: list[dict[str, Any]] = []
     for index, node in enumerate(nodes):
         entry: dict[str, Any] = {"task": node["task"], "name": node["name"]}
+        if node.get("display_name"):
+            entry["display_name"] = node["display_name"]
         deps = _dependencies(definition, node["name"])
         if deps is None and index == 0 and len(nodes) > 1 and not has_edges:
             # Without any depends_on taskmaestro chains the tasks in file order.
@@ -869,6 +888,8 @@ def workflow_document(definition: dict[str, Any]) -> dict[str, Any]:
         tasks.append(entry)
 
     section: dict[str, Any] = {"name": definition["name"]}
+    if definition.get("display_name"):
+        section["display_name"] = definition["display_name"]
     if definition.get("result_task"):
         section["result_task"] = definition["result_task"]
     section["tasks"] = tasks

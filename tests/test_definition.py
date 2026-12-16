@@ -615,3 +615,64 @@ def test_failed_write_keeps_the_original_file(
         write_definition(definition, folder)
     assert (folder / "workflow.yaml").read_text() == WORKFLOW
     assert sorted(path.name for path in folder.iterdir()) == ["workflow.yaml"]
+
+
+DISPLAY_WORKFLOW = """\
+workflow:
+  name: pipeline
+  display_name: My pipeline
+  tasks:
+    - task: tests.conftest.AddOne
+      name: first
+      display_name: First step
+      config_fields: [value]
+    - task: tests.conftest.Double
+      name: second
+      depends_on: first
+"""
+
+
+def test_display_names_round_trip_and_unset_values_are_not_written(tmp_path: Path) -> None:
+    definition = load_definition(_write(tmp_path / "src", DISPLAY_WORKFLOW), describe=True)
+    assert definition["display_name"] == "My pipeline"
+    assert [node["display_name"] for node in definition["nodes"]] == ["First step", None]
+    assert definition["describe"]["display_name"] == "My pipeline"
+    assert [task["display_name"] for task in definition["describe"]["tasks"]] == [
+        "First step",
+        "second",
+    ]
+
+    definition["nodes"][1]["display_name"] = "Second step"
+    write_definition(definition, tmp_path / "out")
+    reloaded = load_definition(tmp_path / "out")
+    assert reloaded["display_name"] == "My pipeline"
+    assert [node["display_name"] for node in reloaded["nodes"]] == ["First step", "Second step"]
+
+    plain = load_definition(_write(tmp_path / "plain"))
+    assert plain["display_name"] is None
+    write_definition(plain, tmp_path / "plain_out")
+    assert "display_name" not in (tmp_path / "plain_out" / "workflow.yaml").read_text()
+
+
+def test_definition_from_workflow_keeps_explicit_display_names() -> None:
+    builder = Workflow.builder("wf", display_name="Flow", result_task="double")
+    builder.add_task(AddOne, display_name="Start", config_fields=["value"])
+    builder.add_task(Double, depends_on="add_one")
+    definition = definition_from_workflow(builder.build(), None, {})
+    assert definition["display_name"] == "Flow"
+    assert [node["display_name"] for node in definition["nodes"]] == ["Start", None]
+
+
+@pytest.mark.parametrize("value", ["", 3])
+def test_write_definition_rejects_invalid_display_names(tmp_path: Path, value: Any) -> None:
+    definition = load_definition(_write(tmp_path / "src"))
+    definition["nodes"][0]["display_name"] = value
+    with pytest.raises(DefinitionError, match="Invalid display name"):
+        write_definition(definition, tmp_path / "out")
+
+
+def test_write_definition_rejects_invalid_workflow_display_name(tmp_path: Path) -> None:
+    definition = load_definition(_write(tmp_path / "src"))
+    definition["display_name"] = " "
+    with pytest.raises(DefinitionError, match="Invalid workflow display name"):
+        write_definition(definition, tmp_path / "out")
