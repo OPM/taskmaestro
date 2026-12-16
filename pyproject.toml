@@ -39,6 +39,14 @@ taskmaestro = "taskmaestro.cli:main"
 "taskmaestro.command" = "taskmaestro.scripts:Command"
 "taskmaestro.python" = "taskmaestro.scripts:PythonScript"
 
+[project.entry-points."taskmaestro.workflows"]
+"demo.collect" = "taskmaestro.demo_workflows.collect:workflow"
+"demo.conditional_if" = "taskmaestro.demo_workflows.conditional_if:workflow"
+"demo.conditional_switch" = "taskmaestro.demo_workflows.conditional_switch:workflow"
+"demo.enums" = "taskmaestro.demo_workflows.enums:workflow"
+"demo.map" = "taskmaestro.demo_workflows.map:workflow"
+"demo.nested" = "taskmaestro.demo_workflows.nested:workflow"
+
 [project.urls]
 Homepage = "https://github.com/OPM/taskmaestro"
 Repository = "https://github.com/OPM/taskmaestro"

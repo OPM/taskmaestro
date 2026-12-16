@@ -974,6 +974,26 @@ python examples/text_analysis/pipeline.py              # Python API
 python examples/text_analysis/pipeline.py --yaml       # YAML config
 ```
 
+### Bundled demo workflows
+
+The wheel also ships small, dependency-free workflows registered as `demo.*`, so they appear in
+`taskmaestro workflow list` and in editors right after installation:
+
+| Name | Shows |
+|---|---|
+| `demo.conditional_if` | If/else with `ConditionTask` and `first_of` |
+| `demo.conditional_switch` | Multi-way `SwitchTask` |
+| `demo.collect` | `collect()` into a keyed input field |
+| `demo.map` | A task mapped over a `dict` in the input file |
+| `demo.nested` | An inner workflow wrapped as a task |
+| `demo.enums` | Enum, `Literal`, list and `dict[str, Path]` input fields |
+
+Each has a sample input file; `python -m taskmaestro.demo_workflows <name>` prints its path:
+
+```bash
+taskmaestro run demo.map --input "$(python -m taskmaestro.demo_workflows map)"
+```
+
 ## Development
 
 ```bash

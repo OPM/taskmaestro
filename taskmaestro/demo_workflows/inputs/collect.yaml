@@ -1,0 +1,11 @@
+# Add FAIL_TEST, a tab or "# type: ignore" to a file to make a check fail.
+load_package:
+  name: taskmaestro-demo
+  version: 1.0.0
+  files:
+    src/demo.py: |
+      def greet(name: str) -> str:
+          return f"Hello {name}"
+    tests/test_demo.py: |
+      def test_greet():
+          assert True
