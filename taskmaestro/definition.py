@@ -36,7 +36,13 @@ from taskmaestro.introspection import (
 )
 from taskmaestro.task import get_input_type
 from taskmaestro.workflow import config_field_adapter
-from taskmaestro.yaml_config import import_class, resolve_task, workflow_imports, yaml_load
+from taskmaestro.yaml_config import (
+    import_class,
+    load_workflow_only,
+    resolve_task,
+    workflow_imports,
+    yaml_load,
+)
 
 SchemaGenerator = type[GenerateJsonSchema]
 ValueFilter = Callable[[Any], Any]
@@ -58,7 +64,12 @@ def _edge(
     collect: str | None = None,
     key: str | None = None,
 ) -> dict[str, Any]:
-    edge = {"from": upstream, "output": output, "to": downstream, "input": input_field}
+    edge: dict[str, Any] = {
+        "from": upstream,
+        "output": output,
+        "to": downstream,
+        "input": input_field,
+    }
     if collect is not None:
         # A member of a collected input: "list" members keep their order, "dict" members a key
         edge["collect"] = collect
@@ -91,6 +102,7 @@ def _empty_definition(name: str, display_name: str | None = None) -> dict[str, A
         "edges": [],
         "inputs": {},
         "task_types": {},
+        "task_type_errors": {},
         "describe": None,
         "describe_error": None,
     }
@@ -172,10 +184,68 @@ def _add_task_type(
         definition["readonly_reasons"].append(f"Cannot describe task '{task_id}': {exc}")
 
 
+NESTED_TASK_PREFIX = "workflow:"
+_NESTED_INPUT_SEPARATOR = "?input="
+
+
+def nested_task_id(workflow_path: str, workflow_input: str | None = None) -> str:
+    """Return the task id of a nested ``workflow:`` entry.
+
+    Nested entries have no ``task:`` string; definitions identify them by
+    ``workflow:<path>`` (plus ``?input=<path>`` when the entry has a
+    ``workflow_input``, which can change the wrapper's input type). Paths are as
+    written in the YAML, relative to the outer workflow file.
+    """
+    task_id = f"{NESTED_TASK_PREFIX}{workflow_path}"
+    if workflow_input:
+        task_id += f"{_NESTED_INPUT_SEPARATOR}{workflow_input}"
+    return task_id
+
+
+def nested_task_type(
+    base_dir: Path,
+    workflow_path: str,
+    workflow_input: str | None = None,
+    *,
+    schema_generator: SchemaGenerator = TaskSchemaGenerator,
+    ancestors: tuple[Path, ...] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Describe a nested workflow as a task type.
+
+    Loads ``workflow_path`` (and ``workflow_input``) relative to ``base_dir``,
+    wraps it like a YAML ``workflow:`` entry and returns
+    ``(task_id, descriptor)``. ``ancestors`` holds the resolved paths of the
+    enclosing workflow files, so a reference cycle is reported.
+
+    Raises ``DefinitionError`` when the inner workflow cannot be loaded or
+    wrapped (for example when it has no single input root).
+    """
+    from taskmaestro.workflow_task import workflow_task
+
+    task_id = nested_task_id(workflow_path, workflow_input)
+    # ``base_dir`` may not exist yet: an outer workflow that has not been saved
+    real_dir = Path(os.path.realpath(base_dir))
+    inner_path = Path(os.path.abspath(real_dir / workflow_path))
+    input_path = Path(os.path.abspath(real_dir / workflow_input)) if workflow_input else None
+    try:
+        with workflow_imports(inner_path.resolve().parent):
+            inner, job_configuration = load_workflow_only(
+                inner_path, input_path, _ancestors=ancestors
+            )
+            cls = workflow_task(inner, job_configuration=job_configuration)
+            return task_id, task_descriptor(task_id, cls, schema_generator)
+    except Exception as exc:  # Errors raised by task modules at import time too.
+        raise DefinitionError(f"Nested workflow '{workflow_path}': {exc}") from exc
+
+
 def _load_nodes(
-    definition: dict[str, Any], config: Any, base_dir: Path, schema_generator: SchemaGenerator
+    definition: dict[str, Any],
+    config: Any,
+    workflow_path: Path,
+    schema_generator: SchemaGenerator,
 ) -> dict[str, set[str]]:
     """Create one node per YAML entry and return the reference lookup."""
+    base_dir = workflow_path.parent
     resolver = TaskResolver()
     candidates: dict[str, set[str]] = {}
     for entry in config.workflow.tasks:
@@ -188,10 +258,27 @@ def _load_nodes(
         if entry.workflow:
             key = entry.workflow
             name = entry.name or _inner_workflow_name(base_dir, entry.workflow)
+            task_id = nested_task_id(entry.workflow, entry.workflow_input)
+            node["task"] = task_id
             node["workflow"] = entry.workflow
-            definition["readonly_reasons"].append(
-                f"Task '{name}' is a nested workflow ('{entry.workflow}')"
-            )
+            if entry.workflow_input:
+                node["workflow_input"] = entry.workflow_input
+            if (
+                task_id not in definition["task_types"]
+                and task_id not in definition["task_type_errors"]
+            ):
+                try:
+                    _, descriptor = nested_task_type(
+                        base_dir,
+                        entry.workflow,
+                        entry.workflow_input,
+                        schema_generator=schema_generator,
+                        ancestors=(workflow_path.resolve(),),
+                    )
+                    definition["task_types"][task_id] = descriptor
+                except DefinitionError as exc:
+                    # The node stays editable; validation reports the problem.
+                    definition["task_type_errors"][task_id] = exc.message
         else:
             key = entry.task
             try:
@@ -445,7 +532,7 @@ def load_definition(
     }
 
     with workflow_imports(workflow_dir):
-        candidates = _load_nodes(definition, config, workflow_dir, schema_generator)
+        candidates = _load_nodes(definition, config, workflow_path, schema_generator)
         _load_edges(definition, config, candidates)
         if config.workflow.result_task:
             definition["result_task"] = _resolve_reference(
@@ -699,7 +786,13 @@ def _check_saveable(definition: dict[str, Any]) -> None:
             raise DefinitionError(
                 f"Invalid display name {node.get('display_name')!r} for task '{name}'", task=name
             )
-        if not node.get("task"):
+        if node.get("workflow") is not None:
+            if not isinstance(node["workflow"], str) or not node["workflow"]:
+                raise DefinitionError(f"Task '{name}' has an invalid nested workflow", task=name)
+            workflow_input = node.get("workflow_input")
+            if workflow_input is not None and not isinstance(workflow_input, str):
+                raise DefinitionError(f"Task '{name}' has an invalid workflow input", task=name)
+        elif not node.get("task"):
             raise DefinitionError(f"Task '{name}' has no task type", task=name)
         names.add(name)
     for edge in definition.get("edges", []):
@@ -870,7 +963,14 @@ def workflow_document(definition: dict[str, Any]) -> dict[str, Any]:
     has_edges = bool(definition.get("edges"))
     tasks: list[dict[str, Any]] = []
     for index, node in enumerate(nodes):
-        entry: dict[str, Any] = {"task": node["task"], "name": node["name"]}
+        entry: dict[str, Any]
+        if node.get("workflow") is not None:
+            entry = {"workflow": node["workflow"]}
+            if node.get("workflow_input"):
+                entry["workflow_input"] = node["workflow_input"]
+            entry["name"] = node["name"]
+        else:
+            entry = {"task": node["task"], "name": node["name"]}
         if node.get("display_name"):
             entry["display_name"] = node["display_name"]
         deps = _dependencies(definition, node["name"])
@@ -931,6 +1031,62 @@ def _write_atomically(path: Path, text: str) -> None:
         raise
 
 
+def _rebased_path(path: str, source_dir: Path, out_dir: Path) -> str:
+    if Path(path).is_absolute():
+        return path
+    # A folder may be a symlink, and `..` in the YAML goes to the parent of its target
+    target = os.path.abspath(Path(os.path.realpath(source_dir)) / path)
+    try:
+        return Path(os.path.relpath(target, os.path.realpath(out_dir))).as_posix()
+    except ValueError:  # Different drives on Windows.
+        return Path(target).as_posix()
+
+
+def rebase_nested_paths(
+    definition: dict[str, Any], source_dir: Path, out_dir: Path
+) -> dict[str, Any]:
+    """Return a copy of ``definition`` with nested paths relative to ``out_dir``.
+
+    ``workflow:`` and ``workflow_input:`` paths are relative to the folder of
+    the workflow file; this rewrites them for a file saved in another folder.
+    Task ids and task type keys of nested nodes follow the new paths.
+    """
+    rebased = dict(definition)
+    rebased["nodes"] = []
+    task_types = dict(definition.get("task_types") or {})
+    errors = dict(definition.get("task_type_errors") or {})
+    for node in definition.get("nodes", []):
+        if node.get("workflow") is None:
+            rebased["nodes"].append(node)
+            continue
+        node = dict(node)
+        old_id = node.get("task")
+        node["workflow"] = _rebased_path(node["workflow"], source_dir, out_dir)
+        if node.get("workflow_input"):
+            node["workflow_input"] = _rebased_path(node["workflow_input"], source_dir, out_dir)
+        node["task"] = nested_task_id(node["workflow"], node.get("workflow_input"))
+        if old_id in task_types:
+            task_types.setdefault(node["task"], {**task_types[old_id], "id": node["task"]})
+        if old_id in errors:
+            errors.setdefault(node["task"], errors[old_id])
+        rebased["nodes"].append(node)
+    rebased["task_types"] = task_types
+    rebased["task_type_errors"] = errors
+    return rebased
+
+
+def _check_nested_files(definition: dict[str, Any], out_dir: Path) -> None:
+    real_dir = Path(os.path.realpath(out_dir))
+    for node in definition["nodes"]:
+        for key in ("workflow", "workflow_input"):
+            path = node.get(key)
+            if path and not Path(os.path.abspath(real_dir / path)).is_file():
+                raise DefinitionError(
+                    f"Nested workflow file '{path}' of task '{node['name']}' does not exist",
+                    task=node["name"],
+                )
+
+
 def write_definition(
     definition: dict[str, Any],
     out_dir: Path,
@@ -938,8 +1094,18 @@ def write_definition(
     workflow_only: bool = False,
     backup: bool = False,
     value_filter: ValueFilter | None = None,
+    source_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Write ``workflow.yaml`` (and ``input.yaml``) for a definition."""
+    """Write ``workflow.yaml`` (and ``input.yaml``) for a definition.
+
+    ``source_dir`` is the folder the definition's nested ``workflow:`` paths are
+    relative to; they are rebased to ``out_dir``. Without it they are written as
+    they are. The result lists the written nested paths per task in
+    ``nested``.
+    """
+    if source_dir is not None:
+        definition = rebase_nested_paths(definition, source_dir, out_dir)
+    _check_nested_files(definition, out_dir)
     workflow_text = "\n".join(
         _dump_yaml({key: value}) for key, value in workflow_document(definition).items()
     )
@@ -967,4 +1133,13 @@ def write_definition(
         "workflow_yaml": str(workflow_path),
         "input_yaml": str(input_path) if input_text is not None else None,
         "backups": backups,
+        "nested": {
+            node["name"]: {
+                "task": node["task"],
+                "workflow": node["workflow"],
+                "workflow_input": node.get("workflow_input"),
+            }
+            for node in definition["nodes"]
+            if node.get("workflow") is not None
+        },
     }

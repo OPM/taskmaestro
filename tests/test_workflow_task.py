@@ -473,15 +473,15 @@ class TestValidation:
         with pytest.raises(WorkflowDefinitionError, match="multiple root tasks"):
             workflow_task(inner_wf)
 
-    def test_no_valid_roots_rejected(self) -> None:
-        """Inner workflow where all roots have config_fields is rejected."""
+    def test_root_config_without_values_is_the_input(self) -> None:
+        """An inner workflow with only configured roots takes their config as input."""
         inner_wf = (
             Workflow.builder("no_roots")
             .add_task(ConfigTask, config_fields=["value", "label"])
             .build()
         )
-        with pytest.raises(WorkflowDefinitionError, match="no root tasks"):
-            workflow_task(inner_wf)
+        input_type = get_input_type(workflow_task(inner_wf))
+        assert set(input_type.model_fields) == {"value", "label"}
 
     def test_root_with_config_fields_excluded(self) -> None:
         """Root tasks with config_fields are excluded from root detection."""
@@ -499,7 +499,12 @@ class TestValidation:
             name="mixed_sub",
             job_configuration=JobConfiguration({"config_task": {"value": 1, "label": "x"}}),
         )
-        assert get_input_type(SubTask) is InnerInput
+        input_type = get_input_type(SubTask)
+        assert set(input_type.model_fields) == {"value", "config_task_value", "label"}
+        assert input_type.model_json_schema()["required"] == ["value"]
+        # The input of the root alone is still accepted.
+        outer = Workflow.builder("outer").add_task(SubTask).build()
+        assert outer.run(InnerInput(value=1)).status == JobStatus.COMPLETED
 
 
 # ============================================================

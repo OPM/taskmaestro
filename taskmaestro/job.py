@@ -12,7 +12,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from taskmaestro.exceptions import WorkflowDefinitionError
 from taskmaestro.task import get_input_type
-from taskmaestro.workflow import Workflow
+from taskmaestro.workflow import Workflow, accepted_input_types
 
 
 class JobStatus(StrEnum):
@@ -94,6 +94,7 @@ class Job(Generic[C]):
         # The effective configuration: the workflow's config defaults with the
         # supplied values layered on top. Everything downstream reads this.
         self.job_configuration = workflow.resolve_configuration(job_configuration)
+        self.workflow_inputs = workflow.workflow_inputs(self.job_configuration)
         self.status: JobStatus = JobStatus.PENDING
         self.result: BaseModel | None = None
         self.error: str | None = None
@@ -109,6 +110,7 @@ class Job(Generic[C]):
         self._validate_task_maps()
         self._validate_task_configuration()
         self._validate_root_task_inputs(config)
+        self._validate_open_inputs(config)
 
     @property
     def skipped_tasks(self) -> list[str]:
@@ -133,7 +135,10 @@ class Job(Generic[C]):
                 if self.job_configuration is not None
                 else set()
             )
-            missing = expected - supplied
+            # Object fields without a value come from the job input instead.
+            missing = (
+                expected - supplied - self.workflow_inputs.open_fields.get(task_name, frozenset())
+            )
             if missing:
                 raise WorkflowDefinitionError(
                     f"Task '{task_name}' is missing configuration fields {sorted(missing)}",
@@ -146,13 +151,32 @@ class Job(Generic[C]):
         # Configured and mapped roots do not consume job.config directly.
         for task_name in self.workflow.input_root_names():
             expected_input = get_input_type(self.workflow._tasks[task_name])
-            if not isinstance(config, expected_input) and not (
-                isinstance(config, EmptyConfig) and _all_optional(expected_input)
+            if (
+                not isinstance(config, accepted_input_types(expected_input))
+                and not (isinstance(config, EmptyConfig) and _all_optional(expected_input))
+                # A merged workflow input carries the root's fields too.
+                and not (
+                    any(self.workflow_inputs.open_fields.values())
+                    and _provides_required(config, expected_input)
+                )
             ):
                 raise WorkflowDefinitionError(
                     f"Root task '{task_name}' expects input type "
                     f"{expected_input.__name__} but got {type(config).__name__}"
                 )
+
+    def _validate_open_inputs(self, config: C) -> None:
+        """Ensure the job input supplies every unconnected object input."""
+        for task_name, fields in self.workflow_inputs.open_fields.items():
+            for field_name in sorted(fields):
+                if not hasattr(config, field_name):
+                    raise WorkflowDefinitionError(
+                        f"Task '{task_name}' needs '{field_name}' from the workflow "
+                        "input: connect it, give it a value, or run the workflow "
+                        "as a nested task",
+                        task_name=task_name,
+                        fields=[field_name],
+                    )
 
     def _validate_task_maps(self) -> None:
         """Validate configured map sources and their key/value types."""
@@ -201,3 +225,18 @@ class Job(Generic[C]):
 def _all_optional(input_type: type[BaseModel]) -> bool:
     """Whether every field of the input model has a default."""
     return not any(field.is_required() for field in input_type.model_fields.values())
+
+
+def _provides_required(config: object, input_type: type[BaseModel]) -> bool:
+    """Whether a merged workflow input supplies every required field of ``input_type``.
+
+    A workflow whose inputs are merged from several tasks gets a generated input
+    model; its legacy roots build their own input from the matching fields.
+    """
+    if isinstance(config, EmptyConfig) or not isinstance(config, BaseModel):
+        return False
+    return all(
+        hasattr(config, name)
+        for name, field in input_type.model_fields.items()
+        if field.is_required()
+    )

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from taskmaestro import (
     ConfigLoadError,
+    EmptyConfig,
     ExecutionContext,
+    JobConfiguration,
     JobStatus,
     Task,
     TaskMap,
@@ -22,6 +27,7 @@ from taskmaestro.definition import (
     definition_from_workflow,
     describe_yaml,
     load_definition,
+    nested_task_type,
     write_definition,
 )
 from taskmaestro.exceptions import DefinitionError
@@ -32,8 +38,18 @@ from taskmaestro.introspection import (
     jsonable,
     model_json_schema,
 )
+from taskmaestro.task import get_input_type
+from taskmaestro.workflow import root_input
 from taskmaestro.yaml_config import load_workflow_only, resolve_task
-from tests.conftest import AddOne, Double, FanInTask, NumberInput, NumberOutput
+from tests.conftest import (
+    AddOne,
+    Double,
+    FanInTask,
+    MergedOutput,
+    MergeTask,
+    NumberInput,
+    NumberOutput,
+)
 
 WORKFLOW = """\
 # A pipeline.
@@ -338,19 +354,175 @@ workflow:
     assert any("connected to an upstream task" in w for w in definition["warnings"])
 
 
-def test_nested_workflows_make_definition_read_only(tmp_path: Path) -> None:
-    folder = tmp_path / "wf"
-    _write(folder, "workflow:\n  name: outer\n  tasks:\n"
-                   "    - workflow: inner.yaml\n    - workflow: missing.yaml\n")  # fmt: skip
-    (folder / "inner.yaml").write_text(WORKFLOW)
+INNER = """\
+workflow:
+  name: inner
+  tasks:
+    - task: tests.conftest.Double
+      name: twice
+    - task: tests.conftest.Double
+      name: again
+      depends_on: twice
+"""
+
+OUTER = """\
+workflow:
+  name: outer
+  tasks:
+    - task: tests.conftest.AddOne
+      name: first
+      config_fields: [value]
+    - workflow: ../inner/workflow.yaml
+      name: nested
+      depends_on: first
+"""
+
+
+def _nested_folders(tmp_path: Path, outer: str = OUTER) -> Path:
+    _write(tmp_path / "inner", INNER)
+    return _write(tmp_path / "outer", outer, "first: {value: 2}\n")
+
+
+def test_nested_workflow_is_an_editable_node_with_a_task_type(tmp_path: Path) -> None:
+    definition = load_definition(_nested_folders(tmp_path))
+
+    assert definition["editable"] is True
+    nested = definition["nodes"][1]
+    assert nested["task"] == "workflow:../inner/workflow.yaml"
+    assert nested["workflow"] == "../inner/workflow.yaml"
+    descriptor = definition["task_types"][nested["task"]]
+    assert descriptor["input_schema"]["title"] == "NumberOutput"
+    assert descriptor["output_schema"]["title"] == "NumberOutput"
+    assert definition["task_type_errors"] == {}
+    assert nested_task_type(tmp_path / "outer", "../inner/workflow.yaml") == (
+        nested["task"],
+        descriptor,
+    )
+
+
+def test_nested_task_type_does_not_need_the_outer_folder(tmp_path: Path) -> None:
+    _write(tmp_path / "inner", INNER, "twice: {}\n")
+
+    _, descriptor = nested_task_type(
+        tmp_path / "unsaved", "../inner/workflow.yaml", "../inner/input.yaml"
+    )
+
+    assert descriptor["output_schema"]["title"] == "NumberOutput"
+
+
+def test_nested_workflow_round_trips_and_runs(tmp_path: Path) -> None:
+    folder = _nested_folders(tmp_path)
+    definition = load_definition(folder)
+
+    result = write_definition(definition, folder)
+
+    assert "- workflow: ../inner/workflow.yaml" in (folder / "workflow.yaml").read_text()
+    assert result["nested"] == {
+        "nested": {
+            "task": "workflow:../inner/workflow.yaml",
+            "workflow": "../inner/workflow.yaml",
+            "workflow_input": None,
+        }
+    }
+    reloaded = load_definition(folder)
+    for key in ("nodes", "edges", "inputs", "task_types"):
+        assert reloaded[key] == definition[key]
+    job = load_workflow_from_yaml(result["workflow_yaml"], result["input_yaml"]).run()
+    assert job.status == JobStatus.COMPLETED
+    assert job.result.value == 12
+
+
+def test_nested_paths_are_rebased_to_the_output_folder(tmp_path: Path) -> None:
+    folder = _nested_folders(tmp_path)
+    (tmp_path / "inner" / "input.yaml").write_text("add: {}\n")
+    _edit_nested_input(folder, "../inner/input.yaml")
+    definition = load_definition(folder)
+
+    result = write_definition(definition, tmp_path / "a" / "b", source_dir=folder)
+
+    nested = load_definition(tmp_path / "a" / "b")["nodes"][1]
+    assert nested["workflow"] == "../../inner/workflow.yaml"
+    assert nested["workflow_input"] == "../../inner/input.yaml"
+    assert nested["task"] == "workflow:../../inner/workflow.yaml?input=../../inner/input.yaml"
+    assert result["nested"]["nested"]["task"] == nested["task"]
+    assert definition["nodes"][1]["workflow"] == "../inner/workflow.yaml"
+
+
+def test_nested_paths_are_rebased_from_the_target_of_a_linked_folder(tmp_path: Path) -> None:
+    folder = _nested_folders(tmp_path)
+    link = tmp_path / "links" / "deep" / "outer"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(folder, target_is_directory=True)
+    definition = load_definition(link)
+
+    write_definition(definition, tmp_path / "a" / "b", source_dir=link)
+    write_definition(definition, link, source_dir=link)
+
+    rebased = load_definition(tmp_path / "a" / "b")["nodes"][1]
+    assert rebased["workflow"] == "../../inner/workflow.yaml"
+    assert load_definition(folder)["nodes"][1]["workflow"] == "../inner/workflow.yaml"
+
+
+def _edit_nested_input(folder: Path, workflow_input: str) -> None:
+    path = folder / "workflow.yaml"
+    path.write_text(
+        path.read_text().replace(
+            "name: nested\n", f"workflow_input: {workflow_input}\n      name: nested\n"
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("inner", "match"),
+    [
+        (None, "Cannot read file"),
+        (
+            INNER.replace("depends_on: twice", "")
+            + "    - task: tests.conftest.FanInTask\n      depends_on: {a: twice, b: again}\n",
+            "multiple root tasks",
+        ),
+        (OUTER.replace("../inner/workflow.yaml", "../outer/workflow.yaml"), "Recursive"),
+    ],
+)
+def test_unwrappable_nested_workflow_keeps_the_definition_editable(
+    tmp_path: Path, inner: str | None, match: str
+) -> None:
+    folder = _write(tmp_path / "outer", OUTER, "first: {value: 2}\n")
+    if inner is not None:
+        _write(tmp_path / "inner", inner)
 
     definition = load_definition(folder)
 
-    assert [node["name"] for node in definition["nodes"]] == ["pipeline", "missing"]
-    assert definition["nodes"][0]["workflow"] == "inner.yaml"
-    assert definition["editable"] is False
-    # Values of read-only definitions are kept even when they are not config fields.
-    assert definition["inputs"] == {"pipeline": {}, "missing": {}}
+    assert definition["editable"] is True
+    task_id = definition["nodes"][1]["task"]
+    assert task_id not in definition["task_types"]
+    assert match in definition["task_type_errors"][task_id]
+    with pytest.raises(DefinitionError, match=match):
+        nested_task_type(folder, "../inner/workflow.yaml")
+
+
+def test_saving_rejects_a_missing_nested_workflow(tmp_path: Path) -> None:
+    definition = load_definition(_nested_folders(tmp_path))
+
+    with pytest.raises(DefinitionError, match="does not exist"):
+        write_definition(definition, tmp_path / "a" / "b")
+
+
+def test_nested_workflow_imports_task_modules_from_its_own_folder(tmp_path: Path) -> None:
+    folder = _nested_folders(tmp_path)
+    (tmp_path / "inner" / "inner_tasks_only_here.py").write_text(
+        "from tests.conftest import Double\n\n\nclass Local(Double):\n    name = 'local'\n"
+    )
+    _write(
+        tmp_path / "inner",
+        INNER.replace("tests.conftest.Double", "inner_tasks_only_here.Local", 1),
+    )
+
+    definition = load_definition(folder)
+
+    assert definition["task_type_errors"] == {}
+    job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+    assert job.status == JobStatus.COMPLETED
 
 
 def test_undescribable_task_makes_definition_read_only(
@@ -676,3 +848,192 @@ def test_write_definition_rejects_invalid_workflow_display_name(tmp_path: Path) 
     definition["display_name"] = " "
     with pytest.raises(DefinitionError, match="Invalid workflow display name"):
         write_definition(definition, tmp_path / "out")
+
+
+STEPS_INNER = """\
+workflow:
+  name: steps
+  tasks:
+    - task: tests.conftest.Step
+      name: first
+      config_fields: [value]
+    - task: tests.conftest.Step
+      name: second
+      depends_on: {value: [first, value]}
+"""
+
+STEPS_OUTER = """\
+workflow:
+  name: outer
+  tasks:
+    - task: tests.conftest.OpenCounter
+      name: open_counter
+    - workflow: ../steps/workflow.yaml
+      workflow_input: ../steps/input.yaml
+      name: nested
+      depends_on: {counter: [open_counter, counter]}
+"""
+
+STEPS_ID = "workflow:../steps/workflow.yaml?input=../steps/input.yaml"
+
+
+def _steps_folders(tmp_path: Path, inner: str = STEPS_INNER) -> Path:
+    _write(tmp_path / "steps", inner, "first: {value: 1}\n")
+    return _write(tmp_path / "outer", STEPS_OUTER, "{}\n")
+
+
+def test_unconnected_objects_of_inner_tasks_are_one_input_of_the_nested_task(
+    tmp_path: Path,
+) -> None:
+    folder = _steps_folders(tmp_path)
+    definition = load_definition(folder)
+
+    descriptor = definition["task_types"][STEPS_ID]
+    assert definition["task_type_errors"] == {}
+    assert list(descriptor["input_schema"]["properties"]) == ["counter", "value"]
+    assert descriptor["input_schema"]["required"] == ["counter"]
+    job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+    assert job.status == JobStatus.COMPLETED
+    assert job.result.value == 21
+
+
+def test_object_config_fields_without_a_value_are_inputs_of_the_nested_task(
+    tmp_path: Path,
+) -> None:
+    inner = STEPS_INNER.replace("config_fields: [value]", "config_fields: [value, counter]")
+    folder = _steps_folders(tmp_path, inner)
+
+    job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+
+    assert job.status == JobStatus.COMPLETED
+    assert job.result.value == 21
+
+
+def test_inner_values_that_are_not_set_are_inputs_of_the_nested_task(tmp_path: Path) -> None:
+    folder = _steps_folders(tmp_path)
+    (tmp_path / "steps" / "input.yaml").write_text("{}\n")
+    (folder / "workflow.yaml").write_text(STEPS_OUTER + "      config_fields: [value]\n")
+    (folder / "input.yaml").write_text("nested: {value: 5}\n")
+
+    definition = load_definition(folder)
+    assert definition["task_type_errors"] == {}
+    schema = definition["task_types"][STEPS_ID]["input_schema"]
+    assert schema["required"] == ["counter", "value"]
+    assert schema["properties"]["value"]["type"] == "integer"
+    job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+    assert job.status == JobStatus.COMPLETED, job.error
+    assert job.result.value == 25
+
+    # A value set in neither place is reported for the outer task.
+    (folder / "input.yaml").write_text("{}\n")
+    with pytest.raises(ConfigLoadError, match="'nested' is missing configuration fields"):
+        load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml")
+
+
+def test_equal_names_of_plain_values_are_separate_inputs(tmp_path: Path) -> None:
+    # Two independent tasks that both have a `value`, but share the `counter`.
+    inner = STEPS_INNER.replace("depends_on: {value: [first, value]}", "config_fields: [value]")
+    inner = inner.replace("  tasks:", "  result_task: second\n  tasks:")
+    folder = _steps_folders(tmp_path, inner)
+    (tmp_path / "steps" / "input.yaml").write_text("{}\n")
+
+    properties = load_definition(folder)["task_types"][STEPS_ID]["input_schema"]["properties"]
+
+    assert list(properties) == ["counter", "first_value", "second_value"]
+
+
+def test_config_input_next_to_an_unconfigured_root() -> None:
+    builder = Workflow.builder("inner")
+    builder.task(AddOne, name="add")
+    builder.task(MergeTask, name="merge", depends_on="add", config_fields=["label"])
+    middle = Workflow.builder("middle")
+    middle.task(workflow_task(builder.build()), name="inner", config_fields=["value", "label"])
+    outer = Workflow.builder("outer")
+    # The values pass through two levels of nesting.
+    outer.task(workflow_task(middle.build()), name="middle", config_fields=["value", "label"])
+
+    config = JobConfiguration({"middle": {"value": 1, "label": "x"}})
+    job = outer.build().run(EmptyConfig(), task_config=config)
+
+    assert job.status == JobStatus.COMPLETED, job.error
+    assert job.result == MergedOutput(result="x:2")
+
+
+def test_inner_values_are_the_defaults_of_the_nested_task(tmp_path: Path) -> None:
+    inner = STEPS_INNER.replace("depends_on: {value: [first, value]}", "config_fields: [value]")
+    inner = inner.replace("  tasks:", "  result_task: second\n  tasks:")
+    folder = _steps_folders(tmp_path, inner)
+    (tmp_path / "steps" / "input.yaml").write_text("second: {value: 3}\n")
+    config_fields = "      config_fields: [first_value, second_value]\n"
+    (folder / "workflow.yaml").write_text(STEPS_OUTER + config_fields)
+
+    # The names are the same as when no value is set.
+    schema = load_definition(folder)["task_types"][STEPS_ID]["input_schema"]
+    assert list(schema["properties"]) == ["counter", "first_value", "second_value"]
+    assert schema["required"] == ["counter", "first_value"]
+    assert schema["properties"]["second_value"]["default"] == 3
+
+    results = []
+    for values in ("{first_value: 1}", "{first_value: 1, second_value: 5}"):
+        (folder / "input.yaml").write_text(f"nested: {values}\n")
+        job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+        assert job.status == JobStatus.COMPLETED, job.error
+        results.append(job.result.value)
+    assert results[1] - results[0] == 2
+
+
+def test_unconfigured_nested_root_keeps_its_values_next_to_another_root() -> None:
+    fixed = Workflow.builder("fixed")
+    fixed.task(AddOne, name="add", config_fields=["value"])
+    nested = workflow_task(
+        fixed.build(), name="fixed", job_configuration=JobConfiguration({"add": {"value": 10}})
+    )
+    middle = Workflow.builder("middle", result_task="fixed")
+    middle.task(nested, name="fixed")
+    middle.task(AddOne, name="other")
+    inputs = middle.build().workflow_inputs()
+
+    # `value` belongs to `other`; the nested workflow keeps its 10.
+    assert list(inputs.fields) == ["value"]
+    assert root_input(SimpleNamespace(value=1), get_input_type(nested)).model_fields_set == set()
+
+
+def test_date_of_an_inner_task_is_a_text_default() -> None:
+    class Dated(BaseModel):
+        day: date
+
+    class DatedTask(Task[Dated, Dated]):
+        def run(self, input: Dated, ctx: ExecutionContext) -> Dated:
+            return input
+
+    for value in ("2024-02-01", date(2024, 2, 1)):
+        builder = Workflow.builder("dated")
+        builder.task(DatedTask, name="dated", config_fields=["day"])
+        config = JobConfiguration({"dated": {"day": value}})
+        nested = workflow_task(builder.build(), job_configuration=config)
+        schema = get_input_type(nested).model_json_schema()
+        assert schema["properties"]["day"]["default"] == "2024-02-01"
+        assert nested().run(EmptyConfig(), ExecutionContext()) == Dated(day=date(2024, 2, 1))
+
+
+def test_inner_inputs_with_the_same_name_need_the_same_type(tmp_path: Path) -> None:
+    clash = "    - task: tests.conftest.OtherStep\n      depends_on: {value: [second, value]}\n"
+    folder = _steps_folders(tmp_path, STEPS_INNER + clash)
+
+    definition = load_definition(folder)
+
+    error = definition["task_type_errors"][STEPS_ID]
+    assert "Workflow input 'counter' is CounterRef for task 'first'" in error
+    assert "OtherCounterRef for task 'other_step'" in error
+
+
+def test_inner_workflow_with_open_inputs_runs_only_as_a_nested_task(tmp_path: Path) -> None:
+    _steps_folders(tmp_path)
+    inner = tmp_path / "steps"
+
+    with pytest.raises(ConfigLoadError, match="needs 'counter' from the workflow input"):
+        load_workflow_from_yaml(inner / "workflow.yaml", inner / "input.yaml")
+    description, error = describe_yaml(inner / "workflow.yaml", inner / "input.yaml")
+    assert error is None
+    assert description is not None
+    assert [task["missing_config_fields"] for task in description["tasks"]] == [[], []]

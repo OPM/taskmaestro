@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import copy
+import re
 import types
 import typing
+from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, get_origin
 
-from pydantic import AliasChoices, AliasPath, BaseModel, TypeAdapter, ValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 from pydantic.fields import FieldInfo
 
 if TYPE_CHECKING:
@@ -195,6 +207,130 @@ def _accepts_field_name(name: str, info: FieldInfo, config: Mapping[str, Any]) -
         (choice.path if isinstance(choice, AliasPath) else [choice]) == [name]
         for choice in choices
     )
+
+
+_NO_VALUE: Any = object()
+
+
+def _config_input(info: FieldInfo, value: Any = _NO_VALUE) -> FieldInfo:
+    """A copy of a field that is read by its own name, as config values are.
+
+    ``value`` becomes the default; without it the field keeps its own.
+    """
+    default: dict[str, Any] = {}
+    if value is not _NO_VALUE:
+        default["default"] = value
+    elif info.default_factory is not None:
+        default["default_factory"] = info.default_factory
+    elif not info.is_required():
+        default["default"] = info.default
+    return FieldInfo.from_annotated_attribute(
+        info.rebuild_annotation(),
+        Field(
+            **default,
+            title=info.title,
+            description=info.description,
+            examples=info.examples,
+            json_schema_extra=info.json_schema_extra,
+        ),
+    )
+
+
+def is_object_annotation(annotation: Any) -> bool:
+    """Return whether a field annotation is an :class:`ObjectModel` (a live object)."""
+    from taskmaestro.object_model import ObjectModel
+
+    return isinstance(annotation, type) and issubclass(annotation, ObjectModel)
+
+
+# Set on a generated workflow input that only adds inputs with a default to the
+# input type of the root task, which can then be given as it is.
+_ROOT_INPUT_TYPE = "__workflow_root_input_type__"
+# Set on a generated workflow input: the names of the config inputs with a default.
+_DEFAULTED_INPUTS = "__workflow_defaulted_inputs__"
+
+
+def accepted_input_types(input_type: type[Any]) -> tuple[type[Any], ...]:
+    """The types whose instances can be the whole input of a task."""
+    types = [input_type]
+    while (root := getattr(types[-1], _ROOT_INPUT_TYPE, None)) is not None:
+        types.append(root)
+    return tuple(types)
+
+
+def _defaulted_inputs(input_type: type[Any]) -> frozenset[str]:
+    """Inputs that keep the value of a nested workflow unless configured or connected.
+
+    An unconfigured root does not take these from the job input, where the same
+    name can belong to another task.
+    """
+    names: frozenset[str] = getattr(input_type, _DEFAULTED_INPUTS, frozenset())
+    return names
+
+
+def root_input(values: Any, input_type: type[BaseModel]) -> BaseModel:
+    """Build the input of an unconfigured root from a merged workflow input."""
+    defaulted = _defaulted_inputs(input_type)
+    return input_type(
+        **{
+            name: getattr(values, name)
+            for name in input_type.model_fields
+            if name not in defaulted and hasattr(values, name)
+        }
+    )
+
+
+@dataclass(frozen=True)
+class WorkflowInputs:
+    """The inputs a workflow takes from its job input (``job.config``).
+
+    ``open_fields`` maps each task to the required object fields it takes from
+    the job input because they are neither connected nor given a value.
+    ``legacy_roots`` are unconfigured roots that receive the whole job input.
+    ``config_inputs`` maps an input name to the ``(task, field)`` of a config
+    field (or map source). It is required when the field is and has no value;
+    otherwise the value (or the field's own default) is the default. Only a task
+    wrapping the workflow takes these; a job has them in its ``JobConfiguration``.
+    ``fields`` holds one annotation per input; objects are merged by name.
+    """
+
+    fields: dict[str, FieldInfo]
+    open_fields: dict[str, frozenset[str]]
+    legacy_roots: tuple[str, ...]
+    config_inputs: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+    def input_type(self, workflow: Workflow) -> type[BaseModel] | None:
+        """Return the input model of the workflow, or None when it takes no input.
+
+        A workflow whose only inputs come from a single legacy root keeps that
+        root's input type. With config inputs that all have a default, instances
+        of the root's input type are still accepted (``accepted_input_types``).
+        """
+        if not self.fields:
+            return None
+        root_type: type[BaseModel] | None = None
+        if len(self.legacy_roots) == 1 and not any(self.open_fields.values()):
+            root_type = get_input_type(workflow._tasks[self.legacy_roots[0]])
+            if not self.config_inputs:
+                return root_type
+            if any(self.fields[name].is_required() for name in self.config_inputs):
+                root_type = None
+        definitions: dict[str, Any] = {
+            name: (info.annotation, info) for name, info in self.fields.items()
+        }
+        input_type = cast(
+            type[BaseModel],
+            create_model(
+                f"{workflow.name.title().replace('_', '').replace('-', '')}Input",
+                __config__=ConfigDict(arbitrary_types_allowed=True),
+                **definitions,
+            ),
+        )
+        defaulted = [name for name in self.config_inputs if not self.fields[name].is_required()]
+        setattr(input_type, _DEFAULTED_INPUTS, frozenset(defaulted))
+        if root_type is not None:
+            setattr(input_type, _ROOT_INPUT_TYPE, root_type)
+        return input_type
 
 
 def config_field_adapter(input_type: type[BaseModel], field_name: str) -> TypeAdapter[Any]:
@@ -454,6 +590,147 @@ class Workflow:
             if deps is None and not self.get_config_fields(name) and not self.is_mapped_task(name)
         ]
 
+    def workflow_inputs(self, job_configuration: JobConfiguration | None = None) -> WorkflowInputs:
+        """Return the inputs this workflow takes from the job input.
+
+        A required object input (an :class:`ObjectModel` such as a live
+        connection) that is not connected to an upstream task and has no value
+        in ``job_configuration`` comes from the job input; when the workflow is
+        wrapped as a task it becomes an input of that task. Inputs with the same
+        name are shared and must have the same type.
+
+        Other config fields and map sources are inputs of the wrapping task
+        only, with the value in ``job_configuration`` as their default. They are
+        never shared, since equal names (two ``start_md``) need not mean equal
+        values: a name that several tasks use is prefixed with the task name
+        (``<task>_<field>``). Names do not depend on which fields have a value.
+
+        Raises:
+            WorkflowDefinitionError: Two inputs with the same name have different
+                types, or a prefixed name is already an input.
+        """
+        configuration = self.resolve_configuration(job_configuration)
+        legacy_roots = tuple(self.input_root_names())
+        fields: dict[str, FieldInfo] = {}
+        owners: dict[str, str] = {}
+        open_fields: dict[str, frozenset[str]] = {}
+
+        def add(task_name: str, field_name: str, info: FieldInfo) -> None:
+            existing = fields.get(field_name)
+            if existing is None:
+                fields[field_name] = info
+                owners[field_name] = task_name
+                return
+            if existing.annotation != info.annotation:
+                raise WorkflowDefinitionError(
+                    f"Workflow input '{field_name}' is {_type_name(existing.annotation)} "
+                    f"for task '{owners[field_name]}' but {_type_name(info.annotation)} "
+                    f"for task '{task_name}'",
+                    task_name=task_name,
+                    fields=[field_name],
+                )
+            if not info.is_required():
+                return
+            if not existing.is_required():
+                fields[field_name] = info
+
+        for task_name in legacy_roots:
+            root_type = get_input_type(self._tasks[task_name])
+            for field_name, info in root_type.model_fields.items():
+                if field_name not in _defaulted_inputs(root_type):
+                    add(task_name, field_name, info)
+        for task_name, deps in self._dependencies.items():
+            if task_name in legacy_roots or isinstance(deps, tuple):
+                continue
+            if isinstance(deps, str) and not self.get_config_fields(task_name):
+                continue
+            input_type = get_input_type(self._tasks[task_name])
+            covered = (
+                configuration.config_fields_for_task(task_name)
+                if configuration is not None
+                else set()
+            )
+            if isinstance(deps, dict):
+                covered = covered | set(deps)
+            elif isinstance(deps, str):
+                covered = covered | set(self.get_output_annotation(deps).model_fields)
+            task_map = self.get_task_map(task_name)
+            if task_map is not None:
+                covered = covered | {task_map.key_as, task_map.value_as}
+            names = frozenset(
+                field_name
+                for field_name, info in input_type.model_fields.items()
+                if field_name not in covered
+                and info.is_required()
+                and is_object_annotation(info.annotation)
+            )
+            if names:
+                open_fields[task_name] = names
+                for field_name in sorted(names):
+                    add(task_name, field_name, input_type.model_fields[field_name])
+        config_inputs = self._config_inputs(configuration, open_fields, fields)
+        return WorkflowInputs(fields, open_fields, legacy_roots, config_inputs)
+
+    def _config_inputs(
+        self,
+        configuration: JobConfiguration | None,
+        open_fields: Mapping[str, frozenset[str]],
+        fields: dict[str, FieldInfo],
+    ) -> dict[str, tuple[str, str]]:
+        """Name the config fields and add them to ``fields``."""
+        found: list[tuple[str, str, FieldInfo]] = []
+        for task_name, task in self._tasks.items():
+            model_fields = get_input_type(task).model_fields
+            values = (
+                configuration.get_config_for_task(task_name) if configuration is not None else {}
+            )
+            task_map = self.get_task_map(task_name)
+            if task_map is not None:
+                item = model_fields[task_map.value_as]
+                source = FieldInfo.from_annotation(
+                    dict[str, item.rebuild_annotation()]  # type: ignore[misc, arg-type]
+                )
+                # Objects given in the configuration are fixed there
+                if task_map.over not in values or not is_object_annotation(item.annotation):
+                    value = values.get(task_map.over, _NO_VALUE)
+                    found.append((task_name, task_map.over, _config_input(source, value)))
+            names = self.get_config_fields(task_name) - open_fields.get(task_name, frozenset())
+            for name, info in model_fields.items():
+                if name not in names or (task_map is not None and name == task_map.over):
+                    continue
+                if is_object_annotation(info.annotation):
+                    continue
+                value = values.get(name, _NO_VALUE)
+                found.append((task_name, name, _config_input(info, value)))
+
+        uses = Counter([*fields, *(field_name for _, field_name, _ in found)])
+        taken = set(fields)
+        names_of: dict[tuple[str, str], str] = {}
+        # Required inputs get their name first; the others can stay fixed instead
+        for task_name, field_name, info in sorted(found, key=lambda f: not f[2].is_required()):
+            name = field_name
+            if uses[field_name] > 1:
+                name = f"{re.sub(r'[^0-9a-zA-Z_]', '_', task_name)}_{field_name}"
+            if name in taken:
+                if not info.is_required():
+                    continue
+                raise WorkflowDefinitionError(
+                    f"Workflow input '{name}' for '{task_name}.{field_name}' is already "
+                    "the name of another input; rename the task",
+                    task_name=task_name,
+                    fields=[field_name],
+                )
+            taken.add(name)
+            names_of[task_name, field_name] = name
+
+        inputs: dict[str, tuple[str, str]] = {}
+        for task_name, field_name, info in found:
+            input_name = names_of.get((task_name, field_name))
+            if input_name is not None:
+                fields[input_name] = info
+                inputs[input_name] = (task_name, field_name)
+        return inputs
+
     def get_output_annotation(self, task_name: str) -> Any:
         """Return a task instance's effective output annotation."""
         output_type = get_output_type(self._tasks[task_name])
@@ -631,7 +908,12 @@ class Workflow:
                         {task_map.key_as, task_map.value_as} if task_map is not None else set()
                     )
                     for field_name, field_info in model_fields.items():
-                        if field_name not in cf | map_fields and field_info.is_required():
+                        # Unconnected objects come from the workflow input.
+                        if (
+                            field_name not in cf | map_fields
+                            and field_info.is_required()
+                            and not is_object_annotation(field_info.annotation)
+                        ):
                             raise IncompleteInputError(
                                 f"Required field '{field_name}' on "
                                 f"{downstream_input.__name__} is not covered by "
@@ -678,14 +960,22 @@ class Workflow:
                     # Check all required fields are covered by upstream or config
                     covered = set(up_fields.keys()) | cf
                     for field_name, field_info in down_fields.items():
-                        if field_name not in covered and field_info.is_required():
+                        # Unconnected objects come from the workflow input.
+                        if (
+                            field_name not in covered
+                            and field_info.is_required()
+                            and not is_object_annotation(field_info.annotation)
+                        ):
                             raise IncompleteInputError(
                                 f"Required field '{field_name}' on "
                                 f"{downstream_input.__name__} is not covered by "
                                 f"upstream output or config_fields"
                             )
                 else:
-                    if not _is_type_compatible(upstream_output, downstream_input):
+                    if not any(
+                        _is_type_compatible(upstream_output, accepted)
+                        for accepted in accepted_input_types(downstream_input)
+                    ):
                         raise WorkflowDefinitionError(
                             f"Type mismatch: {deps} outputs "
                             f"{_type_name(upstream_output)} but {name} expects "
@@ -712,8 +1002,9 @@ class Workflow:
                     )
                 field_annotation = upstream_fields[field_name].annotation
                 downstream_input = get_input_type(task_cls)
-                if field_annotation is not None and not _is_type_compatible(
-                    field_annotation, downstream_input
+                if field_annotation is not None and not any(
+                    _is_type_compatible(field_annotation, accepted)
+                    for accepted in accepted_input_types(downstream_input)
                 ):
                     raise WorkflowDefinitionError(
                         f"Type mismatch: {upstream_name}.{field_name} is "
@@ -801,7 +1092,12 @@ class Workflow:
                 )
                 covered = set(deps.keys()) | cf | map_fields
                 for field_name, field_info in model_fields.items():
-                    if field_name not in covered and field_info.is_required():
+                    # Unconnected objects come from the workflow input.
+                    if (
+                        field_name not in covered
+                        and field_info.is_required()
+                        and not is_object_annotation(field_info.annotation)
+                    ):
                         raise IncompleteInputError(
                             f"Required field '{field_name}' on "
                             f"{downstream_input.__name__} is not mapped to any "

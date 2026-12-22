@@ -303,16 +303,18 @@ class TestIntegrations:
         assert job.status == JobStatus.COMPLETED
         assert job.result == SurfaceOutput(depth=1500.0, kind=Kind.TOP)
 
-    def test_workflow_task_rejects_partially_defaulted_config(self) -> None:
+    def test_workflow_task_takes_config_without_a_value_as_input(self) -> None:
         builder = Workflow.builder("inner")
         builder.task(ConfigOnlyTask, config_fields=["path", "count"], config_defaults={"count": 2})
+        outer = Workflow.builder("outer")
+        outer.task(workflow_task(builder.build()), name="wrapped", config_fields=["path"])
+        job = Job(
+            outer.build(),
+            EmptyConfig(),
+            job_configuration=JobConfiguration({"wrapped": {"path": "a"}}),
+        )
 
-        with pytest.raises(
-            WorkflowDefinitionError,
-            match=r"'inner' needs a job_configuration or config_defaults for: "
-            r"\['config_only_task\.path'\]",
-        ):
-            workflow_task(builder.build())
+        assert Runner().run(job).result == ConfigOnlyOutput(summary="ax2")
 
     def test_workflow_task_accepts_config_filled_by_job_configuration(self) -> None:
         builder = Workflow.builder("inner")
@@ -337,7 +339,7 @@ class TestIntegrations:
 
         assert _run(outer.build()).result == SurfaceOutput(depth=1.0, kind=Kind.TOP)
 
-    def test_workflow_task_requires_map_source(self) -> None:
+    def test_workflow_task_takes_map_source_as_input(self) -> None:
         class ItemInput(BaseModel):
             key: str
             value: int
@@ -359,8 +361,17 @@ class TestIntegrations:
             config_defaults={"scale": 10},
         )
 
-        with pytest.raises(WorkflowDefinitionError, match=r"\['item\.items'\]"):
-            workflow_task(builder.build())
+        outer = Workflow.builder("outer")
+        outer.task(workflow_task(builder.build()), name="wrapped", config_fields=["items"])
+        job = Job(
+            outer.build(),
+            EmptyConfig(),
+            job_configuration=JobConfiguration({"wrapped": {"items": {"a": 1, "b": 2}}}),
+        )
+        result: Any = Runner().run(job).result
+
+        assert job.status == JobStatus.COMPLETED, job.error
+        assert {key: item.value for key, item in result.root.items()} == {"a": 10, "b": 20}
 
     def test_missing_config_fields_counts_defaults_after_resolving(self) -> None:
         workflow = _surfaces()
