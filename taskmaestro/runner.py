@@ -29,7 +29,7 @@ from taskmaestro.hooks.base import BaseHook, Event
 from taskmaestro.job import EmptyConfig, Job, JobConfiguration, JobStatus, TaskResult, TaskStatus
 from taskmaestro.mapping import MappedOutput, TaskMap
 from taskmaestro.task import Task, get_input_type, get_output_type
-from taskmaestro.workflow import Workflow
+from taskmaestro.workflow import Workflow, accepted_input_types, root_input
 
 
 def _required_upstreams(deps: Any) -> set[str]:
@@ -248,6 +248,13 @@ class Runner:
                     for key, value in all_config_values.items()
                     if task_map is None or key != task_map.over
                 }
+                # Unconnected object inputs come from the job input.
+                config_values.update(
+                    {
+                        field: getattr(job.config, field)
+                        for field in job.workflow_inputs.open_fields.get(task_name, ())
+                    }
+                )
 
                 task_started = datetime.now()
                 task: Task[Any, Any] | None = None
@@ -449,6 +456,9 @@ class Runner:
             if isinstance(job.config, EmptyConfig) and not isinstance(job.config, input_type):
                 # All-optional input and no config supplied: use defaults.
                 return input_type()
+            if not isinstance(job.config, accepted_input_types(input_type)):
+                # A merged workflow input: take this root's fields from it.
+                return root_input(job.config, input_type)
             return job.config
         if isinstance(deps, str):
             if not config_values and not configured:

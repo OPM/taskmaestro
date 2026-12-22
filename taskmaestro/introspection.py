@@ -252,6 +252,19 @@ def _describe_errors() -> Iterator[None]:
         raise ConfigLoadError(f"Cannot describe workflow: {exc}") from exc
 
 
+def _input_placeholder(workflow: Workflow, config: JobConfiguration) -> BaseModel:
+    """A job input with every workflow input set, for checks that run no task.
+
+    Unconnected object inputs come from the job input when the workflow runs
+    as a nested task; describing it on its own must not reject them.
+    """
+    inputs = workflow.workflow_inputs(config)
+    input_type = inputs.input_type(workflow)
+    if input_type is None or not any(inputs.open_fields.values()):
+        return EmptyConfig()
+    return input_type.model_construct(**dict.fromkeys(input_type.model_fields))
+
+
 def _describe_loaded(
     workflow: Workflow,
     config: JobConfiguration | None,
@@ -271,11 +284,8 @@ def _describe_loaded(
         # without constructing hooks or executing any tasks. Missing config
         # fields are reported rather than rejected: the input may be a
         # template whose remaining fields the caller fills in.
-        Job(
-            workflow,
-            EmptyConfig(),
-            job_configuration=_fill_missing(workflow, config, missing),
-        )
+        filled = _fill_missing(workflow, config, missing)
+        Job(workflow, _input_placeholder(workflow, filled), job_configuration=filled)
         configured = {
             name: sorted(config.config_fields_for_task(name))
             for name, _task in workflow.topological_order()

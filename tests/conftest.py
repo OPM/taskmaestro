@@ -7,7 +7,7 @@ import time
 import pytest
 from pydantic import BaseModel
 
-from taskmaestro import ExecutionContext, Task
+from taskmaestro import EmptyConfig, ExecutionContext, ObjectModel, Task
 
 # --- Reusable Pydantic models ---
 
@@ -92,6 +92,62 @@ class FanInTask(Task[FanInInput, FanInOutput]):
 
     def run(self, input: FanInInput, ctx: ExecutionContext) -> FanInOutput:
         return FanInOutput(total=input.a.value + input.b.value)
+
+
+class Counter:
+    """A live object that tasks share, like a connection."""
+
+    def __init__(self, step: int) -> None:
+        self.step = step
+
+
+class CounterRef(ObjectModel[Counter]):
+    pass
+
+
+class CounterOutput(BaseModel):
+    counter: CounterRef
+
+
+class OpenCounter(Task[EmptyConfig, CounterOutput]):
+    """A root without input that opens a shared object, like a connection task."""
+
+    name = "open_counter"
+
+    def run(self, input: EmptyConfig, ctx: ExecutionContext) -> CounterOutput:
+        return CounterOutput(counter=CounterRef(value=Counter(step=10)))
+
+
+class StepInput(BaseModel):
+    counter: CounterRef
+    value: int
+
+
+class Step(Task[StepInput, NumberOutput]):
+    """Adds the counter's step to a value."""
+
+    name = "step"
+
+    def run(self, input: StepInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=input.value + input.counter.value.step)
+
+
+class OtherCounterRef(ObjectModel[Counter]):
+    pass
+
+
+class OtherStepInput(BaseModel):
+    counter: OtherCounterRef
+    value: int
+
+
+class OtherStep(Task[OtherStepInput, NumberOutput]):
+    """Takes a ``counter`` of another type than :class:`Step`."""
+
+    name = "other_step"
+
+    def run(self, input: OtherStepInput, ctx: ExecutionContext) -> NumberOutput:
+        return NumberOutput(value=input.value)
 
 
 # --- Models and tasks for config_fields testing ---

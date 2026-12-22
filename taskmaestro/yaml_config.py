@@ -362,6 +362,14 @@ def _check_input_keys(raw_input: dict[str, Any], task_names: typing.Collection[s
             )
 
 
+def _load_inner_workflow(
+    workflow_path: Path, input_path: Path | None, ancestors: tuple[Path, ...]
+) -> tuple[Workflow, JobConfiguration | None]:
+    """Load a nested ``workflow:`` entry with its own folder importable."""
+    with workflow_imports(workflow_path.resolve().parent):
+        return _load_workflow_only(workflow_path, input_path, _ancestors=ancestors)
+
+
 def _load_workflow_only(
     workflow_path: Path,
     input_path: Path | None = None,
@@ -422,9 +430,7 @@ def _load_workflow_only(
             inner_input_path = (
                 base_dir / task_config.workflow_input if task_config.workflow_input else None
             )
-            inner_wf, inner_jc = _load_workflow_only(
-                inner_wf_path, inner_input_path, _ancestors=ancestors
-            )
+            inner_wf, inner_jc = _load_inner_workflow(inner_wf_path, inner_input_path, ancestors)
             inner_name = task_config.name if task_config.name else inner_wf.name
             cls: type[Task[Any, Any]] = _workflow_task(
                 inner_wf, name=inner_name, job_configuration=inner_jc

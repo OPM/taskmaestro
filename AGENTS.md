@@ -22,7 +22,7 @@ mypy taskmaestro               # type check (strict mode)
 | `taskmaestro/exceptions.py` | Exception hierarchy (no internal deps) |
 | `taskmaestro/context.py` | `ExecutionContext` with correlation ID, logger, scratch dir, service registry |
 | `taskmaestro/task.py` | `Task[I, O]` ABC, type introspection (`get_input_type`, `get_output_type`), optional per-class `display_name` (not inherited) |
-| `taskmaestro/workflow.py` | `Workflow` (linear + DAG), `WorkflowBuilder`, validation (cycles, types, fan-in) |
+| `taskmaestro/workflow.py` | `Workflow` (linear + DAG), `WorkflowBuilder`, validation (cycles, types, fan-in); `workflow_inputs()` (unconnected required `ObjectModel` fields without a value come from the job input, merged by name; other config fields are in `config_inputs`, with their value as default, named `<task>_<field>` when not unique; both are the wrapper's inputs when nested) |
 | `taskmaestro/dependencies.py`, `taskmaestro/mapping.py` | Task handles (incl. guard sugar `on`/`otherwise`/`if_true`/`if_false`), output references, `collect()`, `first_of()`, mapped-task configuration |
 | `taskmaestro/conditions.py` | `SwitchTask[I, L]`/`ConditionTask[I]` (label in a `Branch` output), `Condition` (unresolved `when=`), `Guard` (resolved), `when()`, `ContextFlag` (condition on a context value; `Runner.run` checks configured keys are registered before running) |
 | `taskmaestro/condition_tasks.py` | Ready-made conditions registered as `condition.*` task entry points: `Compare`, `IsTrue`, `PathExists` |
@@ -31,7 +31,7 @@ mypy taskmaestro               # type check (strict mode)
 | `taskmaestro/yaml_config.py` | YAML parsing, task imports, workflow and input validation; `load_registered_workflow` pairs an entry-point workflow with an input file |
 | `taskmaestro/cli.py`, `taskmaestro/discovery.py` | CLI (`run`, `validate`, `graph`, `tasks list/describe`, `workflow list/describe`; workflow arguments accept a YAML path or a registered workflow name), plugin entry-point discovery (`load_registry` collects broken entry points instead of raising) |
 | `taskmaestro/introspection.py` | Public JSON helpers: `describe_workflow`, `describe_yaml_workflow`, `describe_registered_workflow`, `task_descriptor`, `TaskSchemaGenerator` (subclass and override `type_annotations` to add schema keys), `jsonable`, `error_payload` |
-| `taskmaestro/definition.py` | Editable graph form of workflow YAML: `load_definition`, `definition_from_workflow`, `write_definition` (atomic, optional `.bak`, `value_filter`); raises `DefinitionError` |
+| `taskmaestro/definition.py` | Editable graph form of workflow YAML: `load_definition`, `definition_from_workflow`, `write_definition` (atomic, optional `.bak`, `value_filter`, `source_dir` rebases nested paths); nested `workflow:` entries are nodes with task id `workflow:<path>` (`nested_task_id`, `nested_task_type`, errors in `task_type_errors`); raises `DefinitionError` |
 | `taskmaestro/demo_workflows/` | Bundled `demo.*` workflows (conditionals, collect, map, nested, enums) registered as `taskmaestro.workflows` entry points, with sample inputs under `inputs/`; `python -m taskmaestro.demo_workflows <name>` prints an input path |
 | `taskmaestro/job.py` | `Job[C]`, `JobStatus`, `TaskStatus`, `TaskResult` dataclass |
 | `taskmaestro/runner.py` | `Runner` — topological execution, timeout via `signal.alarm`, hook dispatch |

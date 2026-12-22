@@ -250,7 +250,7 @@ for name, depth in (("top", 1000.0), ("middle", 1200.0), ("base", 1500.0)):
 
 `Job` layers the supplied configuration over the defaults (`job.job_configuration` holds the result), so the rest of the input is validated exactly as for supplied values.
 
-Configuration reaches the input model by field name, so a default for an aliased field is rejected unless the model sets `populate_by_name` (or the field name is one of its validation aliases). `workflow_task` checks a self-contained inner workflow up front and names any required config field or map source that neither `job_configuration` nor `config_defaults` supplies. When a workflow is exported as a definition, each default must reload from its exported JSON to the same value; values that would not (such as `SecretStr`) raise `DefinitionError`.
+Configuration reaches the input model by field name, so a default for an aliased field is rejected unless the model sets `populate_by_name` (or the field name is one of its validation aliases). When a workflow is wrapped as a task, a required config field or map source that neither `job_configuration` nor `config_defaults` supplies becomes an input of the wrapper. When a workflow is exported as a definition, each default must reload from its exported JSON to the same value; values that would not (such as `SecretStr`) raise `DefinitionError`.
 
 ## Nested Workflows
 
@@ -272,16 +272,45 @@ outer = (
 ```
 
 `workflow_task(inner, name="normalize_text")` is the equivalent factory-style API.
-The inner workflow must have exactly one root that receives input from the outer
+The inner workflow can have at most one root that receives input from the outer
 workflow. Roots supplied entirely by `JobConfiguration` are excluded; if every root is
-configured, pass that configuration to `as_task()` and the wrapper accepts
-`EmptyConfig`:
+configured, pass that configuration to `as_task()` and the wrapper needs no input
+(`EmptyConfig` is accepted):
 
 ```python
 ConfiguredPipeline = inner.as_task(
     name="configured_pipeline",
     job_configuration=inner_config,
 )
+```
+
+Required object inputs (fields typed as an `ObjectModel`, such as a connection) of inner
+tasks that are neither connected to an upstream task nor given a value in the job
+configuration are inputs of the wrapper too. Inputs with the same name are shared, so several
+inner tasks can use one connection from the outer workflow; they must have the same type.
+`Workflow.workflow_inputs(job_configuration)` lists these inputs per task, and the wrapper's
+input type merges them with the fields of the input root (if any). Such a workflow can only
+run on its own when its job input supplies the fields; otherwise creating the `Job` fails
+with "needs '<field>' from the workflow input".
+
+The other `config_fields` (numbers, dates, paths, map sources) are inputs of the wrapper as
+well. A value set in the inner workflow is the default of the input, so the outer workflow only
+sets what it wants to change; a required field without a value is a required input. These are
+not shared: when several inner tasks use the same name, each input is named `<task>_<field>`,
+e.g. `perforate_1_start_md` and `perforate_2_start_md`, whether or not they have a value.
+Object inputs with a value in the inner workflow are fixed there. For example, the inner
+workflow below needs `resinsight` from the outer workflow, which connects it once:
+
+```yaml
+workflow:
+  name: perforate
+  tasks:
+    - task: pipeline.SelectWellPath        # input: resinsight, well_name
+      name: select
+      config_fields: [well_name]
+    - task: pipeline.AddPerforation        # input: resinsight, well_path
+      name: perforate
+      depends_on: {well_path: [select, well_path]}
 ```
 
 The inner tasks share the outer `ExecutionContext`, including services, scratch directory,
@@ -781,8 +810,20 @@ workflow:
       depends_on: normalize_text
 ```
 
-The same root/result type inference and single-unconfigured-root requirement apply as for
-`Workflow.as_task()`.
+The same input and result type inference apply as for `Workflow.as_task()`. Inner
+configuration comes only from the `workflow_input` file; values referring to live objects
+are not available there. Required fields without a value become inputs of the nested task.
+The inner workflow's folder is importable while it loads, so it can use task modules next to
+its own `workflow.yaml`.
+
+In an editable definition (`taskmaestro.definition.load_definition`), a `workflow:` entry is
+a node whose task id is `workflow:<path>` (with `?input=<path>` appended when it has a
+`workflow_input`). Its task type describes the wrapper task, so its inputs and outputs can be
+connected like any other task; `nested_task_type()` builds the same descriptor for a new
+entry. If the inner workflow cannot be wrapped (missing file, several input roots, a
+reference cycle, inputs with the same name but different types), the definition stays
+editable and `task_type_errors` holds the reason. `write_definition(..., source_dir=...)`
+rebases the relative nested paths when the file is written to another folder.
 
 ## Script and Command Tasks
 
