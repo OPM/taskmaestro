@@ -503,6 +503,90 @@ def test_unwrappable_nested_workflow_keeps_the_definition_editable(
         nested_task_type(folder, "../inner/workflow.yaml")
 
 
+CONFIGURED_INNER = """\
+workflow:
+  name: inner
+  result_task: twice
+  tasks:
+    - task: tests.conftest.AddOne
+      name: start
+      config_fields: [value]
+    - task: tests.conftest.Double
+      name: twice
+      depends_on: start
+"""
+
+# A second task with a `value` field renames the input `value` to `start_value`
+RENAMED_INNER = (
+    CONFIGURED_INNER
+    + """\
+    - task: tests.conftest.AddOne
+      name: extra
+      config_fields: [value]
+"""
+)
+
+CONFIGURED_OUTER = """\
+workflow:
+  name: outer
+  tasks:
+    - workflow: ../inner/workflow.yaml
+      name: nested
+      config_fields: [value]
+"""
+
+CONNECTED_OUTER = """\
+workflow:
+  name: outer
+  tasks:
+    - task: tests.conftest.AddOne
+      name: first
+      config_fields: [value]
+    - workflow: ../inner/workflow.yaml
+      name: nested
+      depends_on: {value: [first, value]}
+"""
+
+
+# Outer workflows giving the nested input `value` a value, or connecting it
+NESTED_INPUT_CASES = [
+    (CONFIGURED_OUTER, "nested: {value: 100}\n", "has a value for"),
+    (CONNECTED_OUTER, "first: {value: 1}\n", "connects"),
+]
+
+
+@pytest.mark.parametrize(("outer", "inputs", "action"), NESTED_INPUT_CASES)
+def test_inputs_of_a_nested_workflow_load_without_warnings(
+    tmp_path: Path, outer: str, inputs: str, action: str
+) -> None:
+    _write(tmp_path / "inner", CONFIGURED_INNER, "start: {value: 5}\n")
+    folder = _write(tmp_path / "outer", outer, inputs)
+
+    definition = load_definition(folder)
+
+    assert definition["warnings"] == []
+    job = load_workflow_from_yaml(folder / "workflow.yaml", folder / "input.yaml").run()
+    assert job.status == JobStatus.COMPLETED
+
+
+@pytest.mark.parametrize(("outer", "inputs", "action"), NESTED_INPUT_CASES)
+def test_inputs_the_nested_workflow_no_longer_has_are_warned_about_and_kept(
+    tmp_path: Path, outer: str, inputs: str, action: str
+) -> None:
+    _write(tmp_path / "inner", RENAMED_INNER, "start: {value: 5}\nextra: {value: 7}\n")
+    folder = _write(tmp_path / "outer", outer, inputs)
+
+    definition = load_definition(folder)
+
+    assert definition["editable"] is True
+    assert definition["warnings"] == [
+        f"Task 'nested' {action} 'value', which is not an input of the nested workflow "
+        "'../inner/workflow.yaml'; it may have been renamed to 'extra_value', 'start_value'"
+    ]
+    if outer == CONFIGURED_OUTER:
+        assert definition["inputs"]["nested"] == {"value": 100}
+
+
 def test_saving_rejects_a_missing_nested_workflow(tmp_path: Path) -> None:
     definition = load_definition(_nested_folders(tmp_path))
 

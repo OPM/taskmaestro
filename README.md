@@ -822,8 +822,11 @@ a node whose task id is `workflow:<path>` (with `?input=<path>` appended when it
 connected like any other task; `nested_task_type()` builds the same descriptor for a new
 entry. If the inner workflow cannot be wrapped (missing file, several input roots, a
 reference cycle, inputs with the same name but different types), the definition stays
-editable and `task_type_errors` holds the reason. `write_definition(..., source_dir=...)`
-rebases the relative nested paths when the file is written to another folder.
+editable and `task_type_errors` holds the reason. The inputs of a nested task follow the
+inner workflow, so renaming an inner task can rename them; a value or connection for an input
+the nested workflow no longer has is kept and reported in `warnings`.
+`write_definition(..., source_dir=...)` rebases the relative nested paths when the file is
+written to another folder.
 
 A workflow built in Python that wraps another workflow with `as_task()` or `workflow_task()`
 has no file to refer to. `definition_from_workflow()` gives such a task the id
