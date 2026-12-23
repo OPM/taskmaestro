@@ -29,6 +29,7 @@ from taskmaestro.definition import (
     load_definition,
     nested_task_type,
     python_workflow_task_id,
+    rebase_nested_paths,
     workflow_document,
     write_definition,
 )
@@ -585,6 +586,61 @@ def test_inputs_the_nested_workflow_no_longer_has_are_warned_about_and_kept(
     ]
     if outer == CONFIGURED_OUTER:
         assert definition["inputs"]["nested"] == {"value": 100}
+
+
+def test_unnamed_nested_entry_is_named_after_its_workflow(tmp_path: Path) -> None:
+    unnamed = OUTER.replace("      name: nested\n", "").replace("depends_on: first", "")
+    folder = _nested_folders(tmp_path, unnamed)
+
+    assert load_definition(folder)["nodes"][1]["name"] == "inner"
+
+    # Without a readable inner workflow, the file name is used.
+    (tmp_path / "inner" / "workflow.yaml").unlink()
+    assert load_definition(folder)["nodes"][1]["name"] == "workflow"
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"workflow": ""}, "invalid nested workflow"),
+        ({"workflow": 3}, "invalid nested workflow"),
+        ({"workflow_input": 3}, "invalid workflow input"),
+    ],
+)
+def test_saving_rejects_invalid_nested_paths(
+    tmp_path: Path, change: dict[str, Any], match: str
+) -> None:
+    definition = load_definition(_nested_folders(tmp_path))
+    definition["nodes"][1].update(change)
+
+    with pytest.raises(DefinitionError, match=match):
+        write_definition(definition, tmp_path / "outer")
+
+
+def test_absolute_nested_paths_are_not_rebased(tmp_path: Path) -> None:
+    folder = _nested_folders(tmp_path)
+    inner = (tmp_path / "inner" / "workflow.yaml").as_posix()
+    definition = load_definition(folder)
+    definition["nodes"][1]["workflow"] = inner
+
+    write_definition(definition, tmp_path / "a" / "b", source_dir=folder)
+
+    assert load_definition(tmp_path / "a" / "b")["nodes"][1]["workflow"] == inner
+
+
+def test_nested_paths_on_another_drive_become_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _nested_folders(tmp_path)
+    definition = load_definition(folder)
+
+    def other_drive(path: str, start: str) -> str:
+        raise ValueError("path is on mount 'C:', start on mount 'D:'")
+
+    monkeypatch.setattr("taskmaestro.definition.os.path.relpath", other_drive)
+    rebased = rebase_nested_paths(definition, folder, tmp_path / "a")
+
+    assert rebased["nodes"][1]["workflow"] == (tmp_path / "inner" / "workflow.yaml").as_posix()
 
 
 def test_saving_rejects_a_missing_nested_workflow(tmp_path: Path) -> None:
