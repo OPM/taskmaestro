@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,11 +18,21 @@ from taskmaestro import (
     Task,
     Workflow,
     WorkflowDefinitionError,
+    introspection,
     workflow_task,
 )
 from taskmaestro.hooks.base import BaseHook
 from taskmaestro.task import get_input_type, get_output_type
-from tests.conftest import AddOne, Counter, CounterRef, Double, NumberOutput, OpenCounter, Step
+from tests.conftest import (
+    AddOne,
+    Counter,
+    CounterRef,
+    Double,
+    NumberOutput,
+    OpenCounter,
+    OtherStep,
+    Step,
+)
 
 # --- Models ---
 
@@ -563,6 +574,26 @@ class RequiredRoot(Task[InnerInput, InnerOutput]):
         return InnerOutput(result=input.value)
 
 
+class OptionalText(BaseModel):
+    value: str = ""
+
+
+class TextRoot(Task[OptionalText, InnerOutput]):
+    """A root whose ``value`` is text, where :class:`OptionalRoot` has a number."""
+
+    name = "text_root"
+
+    def run(self, input: OptionalText, ctx: ExecutionContext) -> InnerOutput:
+        return InnerOutput(result=len(input.value))
+
+
+def _roots_with_clashing_types() -> Workflow:
+    builder = Workflow.builder("roots", result_task="number")
+    builder.task(OptionalRoot, name="number")
+    builder.task(TextRoot, name="text")
+    return builder.build()
+
+
 class TagsInput(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
@@ -597,6 +628,55 @@ class TestWorkflowInputs:
 
             assert list(inputs.fields) == ["value"]
             assert inputs.fields["value"].is_required()
+
+    def test_roots_whose_inputs_share_a_name_with_another_type_still_run(self) -> None:
+        # Each legacy root gets its own input, so nothing is merged.
+        workflow = _roots_with_clashing_types()
+
+        job = Runner().run(Job(workflow, EmptyConfig()))
+
+        assert job.status == JobStatus.COMPLETED, job.error
+        assert job.result == InnerOutput(result=0)
+
+    def test_clashing_types_cannot_be_merged_into_one_input(self) -> None:
+        inputs = _roots_with_clashing_types().workflow_inputs()
+
+        assert inputs.conflict is not None
+        assert list(inputs.fields) == ["value"]
+        with pytest.raises(WorkflowDefinitionError) as excinfo:
+            inputs.input_type(_roots_with_clashing_types())
+        assert str(excinfo.value) == (
+            "Workflow input 'value' is int for task 'number' but str for task 'text'"
+        )
+        assert excinfo.value.task_name == "text"
+        assert excinfo.value.fields == ["value"]
+
+    def test_a_job_with_object_inputs_of_clashing_types_is_rejected(self) -> None:
+        # Both `counter` inputs would come from the one job input.
+        builder = Workflow.builder("counters", result_task="step")
+        builder.task(Step, name="step", config_fields=["value"])
+        builder.task(OtherStep, name="other_step", config_fields=["value"])
+        config = JobConfiguration({"step": {"value": 1}, "other_step": {"value": 2}})
+
+        with pytest.raises(
+            WorkflowDefinitionError,
+            match="'counter' is CounterRef for task 'step' but OtherCounterRef",
+        ):
+            Job(builder.build(), EmptyConfig(), job_configuration=config)
+
+    def test_roots_with_clashing_types_can_be_described(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        workflow = _roots_with_clashing_types()
+        monkeypatch.setattr(introspection, "registered_workflow", lambda name: workflow)
+        # With an input the description checks it as a job would.
+        input_path = tmp_path / "input.yaml"
+        input_path.write_text("{}\n")
+
+        description = introspection.describe_registered_workflow("roots", input_path)
+
+        assert [task["name"] for task in description["tasks"]] == ["number", "text"]
+        assert [task["missing_config_fields"] for task in description["tasks"]] == [[], []]
 
     def test_a_workflow_without_inputs_has_no_input_type(self) -> None:
         workflow = Workflow.builder("opens").add_task(OpenCounter).build()

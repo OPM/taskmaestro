@@ -259,9 +259,11 @@ def _input_placeholder(workflow: Workflow, config: JobConfiguration) -> BaseMode
     as a nested task; describing it on its own must not reject them.
     """
     inputs = workflow.workflow_inputs(config)
-    input_type = inputs.input_type(workflow)
-    if input_type is None or not any(inputs.open_fields.values()):
+    if not any(inputs.open_fields.values()):
+        # Legacy roots alone may share a field name with another type.
         return EmptyConfig()
+    input_type = inputs.input_type(workflow)
+    assert input_type is not None  # The open fields are inputs.
     return input_type.model_construct(**dict.fromkeys(input_type.model_fields))
 
 
