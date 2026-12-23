@@ -230,6 +230,20 @@ def nested_task_type(
     Raises ``DefinitionError`` when the inner workflow cannot be loaded or
     wrapped (for example when it has no single input root).
     """
+    task_id, _, descriptor = _nested_task(
+        base_dir, workflow_path, workflow_input, schema_generator, ancestors
+    )
+    return task_id, descriptor
+
+
+def _nested_task(
+    base_dir: Path,
+    workflow_path: str,
+    workflow_input: str | None,
+    schema_generator: SchemaGenerator,
+    ancestors: tuple[Path, ...],
+) -> tuple[str, frozenset[str], dict[str, Any]]:
+    """Return ``(task_id, input field names, descriptor)`` of a nested workflow."""
     from taskmaestro.workflow_task import workflow_task
 
     task_id = nested_task_id(workflow_path, workflow_input)
@@ -243,9 +257,47 @@ def nested_task_type(
                 inner_path, input_path, _ancestors=ancestors
             )
             cls = workflow_task(inner, job_configuration=job_configuration)
-            return task_id, task_descriptor(task_id, cls, schema_generator)
+            fields = frozenset(get_input_type(cls).model_fields)
+            return task_id, fields, task_descriptor(task_id, cls, schema_generator)
     except Exception as exc:  # Errors raised by task modules at import time too.
         raise DefinitionError(f"Nested workflow '{workflow_path}': {exc}") from exc
+
+
+def _warn_unknown_nested_inputs(
+    definition: dict[str, Any], nested_inputs: dict[str, frozenset[str]]
+) -> None:
+    """Warn about values and connections for inputs a nested workflow does not have.
+
+    The inputs of a nested task follow the inner workflow: renaming an inner
+    task, or adding one with a field of the same name, renames them
+    (``<task>_<field>``). The outer workflow then refers to an input that no
+    longer exists and fails when it runs. The values are kept, so nothing is
+    lost before the user picks the new input.
+    """
+    for node in definition["nodes"]:
+        fields = nested_inputs.get(node["task"]) if node.get("workflow") else None
+        if fields is None:
+            continue
+        name = node["name"]
+        used = [(field, "has a value for") for field in node["config_fields"]]
+        used += [
+            (edge["input"], "connects")
+            for edge in definition["edges"]
+            if edge["to"] == name and edge["input"] is not None
+        ]
+        seen: set[str] = set()
+        for field, action in used:
+            if field in fields or field in seen:
+                continue
+            seen.add(field)
+            renamed = sorted(f for f in fields if f.endswith(f"_{field}"))
+            hint = (
+                f"; it may have been renamed to {', '.join(map(repr, renamed))}" if renamed else ""
+            )
+            definition["warnings"].append(
+                f"Task '{name}' {action} '{field}', which is not an input of the nested "
+                f"workflow '{node['workflow']}'{hint}"
+            )
 
 
 def _load_nodes(
@@ -253,8 +305,12 @@ def _load_nodes(
     config: Any,
     workflow_path: Path,
     schema_generator: SchemaGenerator,
+    nested_inputs: dict[str, frozenset[str]],
 ) -> dict[str, set[str]]:
-    """Create one node per YAML entry and return the reference lookup."""
+    """Create one node per YAML entry and return the reference lookup.
+
+    ``nested_inputs`` receives the input field names of each nested task type.
+    """
     base_dir = workflow_path.parent
     resolver = TaskResolver()
     candidates: dict[str, set[str]] = {}
@@ -278,14 +334,15 @@ def _load_nodes(
                 and task_id not in definition["task_type_errors"]
             ):
                 try:
-                    _, descriptor = nested_task_type(
+                    _, fields, descriptor = _nested_task(
                         base_dir,
                         entry.workflow,
                         entry.workflow_input,
-                        schema_generator=schema_generator,
-                        ancestors=(workflow_path.resolve(),),
+                        schema_generator,
+                        (workflow_path.resolve(),),
                     )
                     definition["task_types"][task_id] = descriptor
+                    nested_inputs[task_id] = fields
                 except DefinitionError as exc:
                     # The node stays editable; validation reports the problem.
                     definition["task_type_errors"][task_id] = exc.message
@@ -542,7 +599,10 @@ def load_definition(
     }
 
     with workflow_imports(workflow_dir):
-        candidates = _load_nodes(definition, config, workflow_path, schema_generator)
+        nested_inputs: dict[str, frozenset[str]] = {}
+        candidates = _load_nodes(
+            definition, config, workflow_path, schema_generator, nested_inputs
+        )
         _load_edges(definition, config, candidates)
         if config.workflow.result_task:
             definition["result_task"] = _resolve_reference(
@@ -550,6 +610,7 @@ def load_definition(
             )
         definition["editable"] = not definition["readonly_reasons"]
         _load_inputs(definition, input_path)
+        _warn_unknown_nested_inputs(definition, nested_inputs)
 
         if describe:
             definition["describe"], definition["describe_error"] = describe_yaml(
