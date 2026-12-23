@@ -825,6 +825,12 @@ reference cycle, inputs with the same name but different types), the definition 
 editable and `task_type_errors` holds the reason. `write_definition(..., source_dir=...)`
 rebases the relative nested paths when the file is written to another folder.
 
+A workflow built in Python that wraps another workflow with `as_task()` or `workflow_task()`
+has no file to refer to. `definition_from_workflow()` gives such a task the id
+`python-workflow:<task name>` (`python_workflow_task_id()`), a task type describing the
+wrapper and a `python_workflow` key with the inner workflow's name. The definition is
+read-only, and saving rejects these tasks.
+
 ## Script and Command Tasks
 
 Two built-in tasks run user code without a Task class. Both run a subprocess and return
