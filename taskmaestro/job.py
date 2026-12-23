@@ -167,6 +167,9 @@ class Job(Generic[C]):
 
     def _validate_open_inputs(self, config: C) -> None:
         """Ensure the job input supplies every unconnected object input."""
+        if any(self.workflow_inputs.open_fields.values()):
+            # The job input then carries the inputs of several tasks by name.
+            self.workflow_inputs.check_mergeable()
         for task_name, fields in self.workflow_inputs.open_fields.items():
             for field_name in sorted(fields):
                 if not hasattr(config, field_name):

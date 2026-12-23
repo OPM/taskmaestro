@@ -281,6 +281,21 @@ def root_input(values: Any, input_type: type[BaseModel]) -> BaseModel:
 
 
 @dataclass(frozen=True)
+class InputConflict:
+    """Two inputs of a workflow with the same name but different types."""
+
+    message: str
+    task_name: str
+    field_name: str
+
+    def error(self) -> WorkflowDefinitionError:
+        """Return the error to raise when the inputs must be merged."""
+        return WorkflowDefinitionError(
+            self.message, task_name=self.task_name, fields=[self.field_name]
+        )
+
+
+@dataclass(frozen=True)
 class WorkflowInputs:
     """The inputs a workflow takes from its job input (``job.config``).
 
@@ -292,12 +307,24 @@ class WorkflowInputs:
     otherwise the value (or the field's own default) is the default. Only a task
     wrapping the workflow takes these; a job has them in its ``JobConfiguration``.
     ``fields`` holds one annotation per input; objects are merged by name.
+    ``conflict`` is the first input whose name another input has with another
+    type; the inputs then cannot be merged into one model (``check_mergeable``).
     """
 
     fields: dict[str, FieldInfo]
     open_fields: dict[str, frozenset[str]]
     legacy_roots: tuple[str, ...]
     config_inputs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    conflict: InputConflict | None = None
+
+    def check_mergeable(self) -> None:
+        """Raise WorkflowDefinitionError if two inputs with one name differ in type.
+
+        Only a merged input needs this: separate legacy roots each get their own
+        input, so their fields may share a name with another type.
+        """
+        if self.conflict is not None:
+            raise self.conflict.error()
 
     def input_type(self, workflow: Workflow) -> type[BaseModel] | None:
         """Return the input model of the workflow, or None when it takes no input.
@@ -305,7 +332,12 @@ class WorkflowInputs:
         A workflow whose only inputs come from a single legacy root keeps that
         root's input type. With config inputs that all have a default, instances
         of the root's input type are still accepted (``accepted_input_types``).
+
+        Raises:
+            WorkflowDefinitionError: Two inputs with the same name have
+                different types (see ``check_mergeable``).
         """
+        self.check_mergeable()
         if not self.fields:
             return None
         root_type: type[BaseModel] | None = None
@@ -597,7 +629,8 @@ class Workflow:
         connection) that is not connected to an upstream task and has no value
         in ``job_configuration`` comes from the job input; when the workflow is
         wrapped as a task it becomes an input of that task. Inputs with the same
-        name are shared and must have the same type.
+        name are shared and must have the same type to be merged; a clash is
+        recorded in ``conflict`` and raised when a merged input is needed.
 
         Other config fields and map sources are inputs of the wrapping task
         only, with the value in ``job_configuration`` as their default. They are
@@ -606,14 +639,14 @@ class Workflow:
         (``<task>_<field>``). Names do not depend on which fields have a value.
 
         Raises:
-            WorkflowDefinitionError: Two inputs with the same name have different
-                types, or a prefixed name is already an input.
+            WorkflowDefinitionError: A prefixed name is already an input.
         """
         configuration = self.resolve_configuration(job_configuration)
         legacy_roots = tuple(self.input_root_names())
         fields: dict[str, FieldInfo] = {}
         owners: dict[str, str] = {}
         open_fields: dict[str, frozenset[str]] = {}
+        conflicts: list[InputConflict] = []
 
         def add(task_name: str, field_name: str, info: FieldInfo) -> None:
             existing = fields.get(field_name)
@@ -622,13 +655,16 @@ class Workflow:
                 owners[field_name] = task_name
                 return
             if existing.annotation != info.annotation:
-                raise WorkflowDefinitionError(
-                    f"Workflow input '{field_name}' is {_type_name(existing.annotation)} "
-                    f"for task '{owners[field_name]}' but {_type_name(info.annotation)} "
-                    f"for task '{task_name}'",
-                    task_name=task_name,
-                    fields=[field_name],
+                conflicts.append(
+                    InputConflict(
+                        f"Workflow input '{field_name}' is {_type_name(existing.annotation)} "
+                        f"for task '{owners[field_name]}' but {_type_name(info.annotation)} "
+                        f"for task '{task_name}'",
+                        task_name,
+                        field_name,
+                    )
                 )
+                return
             if not info.is_required():
                 return
             if not existing.is_required():
@@ -669,7 +705,13 @@ class Workflow:
                 for field_name in sorted(names):
                     add(task_name, field_name, input_type.model_fields[field_name])
         config_inputs = self._config_inputs(configuration, open_fields, fields)
-        return WorkflowInputs(fields, open_fields, legacy_roots, config_inputs)
+        return WorkflowInputs(
+            fields,
+            open_fields,
+            legacy_roots,
+            config_inputs,
+            conflicts[0] if conflicts else None,
+        )
 
     def _config_inputs(
         self,
