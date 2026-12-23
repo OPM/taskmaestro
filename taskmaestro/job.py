@@ -233,8 +233,6 @@ def _provides_required(config: object, input_type: type[BaseModel]) -> bool:
     A workflow whose inputs are merged from several tasks gets a generated input
     model; its legacy roots build their own input from the matching fields.
     """
-    if isinstance(config, EmptyConfig) or not isinstance(config, BaseModel):
-        return False
     return all(
         hasattr(config, name)
         for name, field in input_type.model_fields.items()

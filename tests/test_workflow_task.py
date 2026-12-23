@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from taskmaestro import (
+    EmptyConfig,
     ExecutionContext,
     Job,
     JobConfiguration,
@@ -20,6 +21,7 @@ from taskmaestro import (
 )
 from taskmaestro.hooks.base import BaseHook
 from taskmaestro.task import get_input_type, get_output_type
+from tests.conftest import AddOne, Counter, CounterRef, Double, NumberOutput, OpenCounter, Step
 
 # --- Models ---
 
@@ -536,3 +538,143 @@ class TestJobConfiguration:
         assert result.status == JobStatus.COMPLETED
         # InnerAdd: 3+1=4 -> value=4, label="hello" -> 4 + len("hello") = 9
         assert result.result.result == 9  # type: ignore[union-attr]
+
+
+# ============================================================
+# TestWorkflowInputs
+# ============================================================
+
+
+class OptionalValue(BaseModel):
+    value: int = 0
+
+
+class OptionalRoot(Task[OptionalValue, InnerOutput]):
+    name = "optional_root"
+
+    def run(self, input: OptionalValue, ctx: ExecutionContext) -> InnerOutput:
+        return InnerOutput(result=input.value)
+
+
+class RequiredRoot(Task[InnerInput, InnerOutput]):
+    name = "required_root"
+
+    def run(self, input: InnerInput, ctx: ExecutionContext) -> InnerOutput:
+        return InnerOutput(result=input.value)
+
+
+class TagsInput(BaseModel):
+    tags: list[str] = Field(default_factory=list)
+
+
+class Tags(Task[TagsInput, StringResult]):
+    name = "tags"
+
+    def run(self, input: TagsInput, ctx: ExecutionContext) -> StringResult:
+        return StringResult(text=",".join(input.tags))
+
+
+class FirstValueInput(BaseModel):
+    first_value: int
+
+
+class FirstValue(Task[FirstValueInput, InnerOutput]):
+    name = "first_value"
+
+    def run(self, input: FirstValueInput, ctx: ExecutionContext) -> InnerOutput:
+        return InnerOutput(result=input.first_value)
+
+
+class TestWorkflowInputs:
+    def test_a_required_root_field_wins_over_an_optional_one(self) -> None:
+        # Two roots take the same job input; it is required if either needs it.
+        for first, second in ((OptionalRoot, RequiredRoot), (RequiredRoot, OptionalRoot)):
+            builder = Workflow.builder("roots", result_task="a")
+            builder.task(first, name="a")
+            builder.task(second, name="b")
+
+            inputs = builder.build().workflow_inputs()
+
+            assert list(inputs.fields) == ["value"]
+            assert inputs.fields["value"].is_required()
+
+    def test_a_workflow_without_inputs_has_no_input_type(self) -> None:
+        workflow = Workflow.builder("opens").add_task(OpenCounter).build()
+
+        assert workflow.workflow_inputs().input_type(workflow) is None
+        assert get_input_type(workflow_task(workflow)).__name__ == "EmptyConfig"
+
+    def test_a_default_factory_is_kept_for_an_input_without_value(self) -> None:
+        builder = Workflow.builder("tagged")
+        builder.task(Tags, name="tags", config_fields=["tags"])
+        Wrapped = workflow_task(builder.build())
+
+        field = get_input_type(Wrapped).model_fields["tags"]
+        assert field.default_factory is list
+        result = Wrapped().run(get_input_type(Wrapped)(), ExecutionContext())
+        assert result == StringResult(text="")
+
+    def test_an_object_with_a_value_in_the_inner_workflow_stays_fixed(self) -> None:
+        builder = Workflow.builder("stepped")
+        builder.task(Step, name="step", config_fields=["counter", "value"])
+        config = JobConfiguration(
+            {"step": {"counter": CounterRef(value=Counter(step=10)), "value": 1}}
+        )
+        Wrapped = workflow_task(builder.build(), job_configuration=config)
+
+        assert list(get_input_type(Wrapped).model_fields) == ["value"]
+        result = Wrapped().run(get_input_type(Wrapped)(value=5), ExecutionContext())
+        assert result.value == 15
+
+    def test_a_prefixed_name_that_is_taken_is_rejected_when_required(self) -> None:
+        # `first.value` and `other.value` become `first_value` and `other_value`,
+        # but `first_value` is a field of another task.
+        builder = Workflow.builder("clash", result_task="first")
+        builder.task(InnerAdd, name="first", config_fields=["value"])
+        builder.task(InnerAdd, name="other", config_fields=["value"])
+        builder.task(FirstValue, name="named", config_fields=["first_value"])
+        workflow = builder.build()
+
+        with pytest.raises(
+            WorkflowDefinitionError, match=r"'first_value' for 'named\.first_value'"
+        ):
+            workflow.workflow_inputs()
+
+        # A field with a value keeps it instead of becoming an input.
+        config = JobConfiguration({"first": {"value": 1}})
+        inputs = workflow.workflow_inputs(config)
+        assert inputs.config_inputs == {
+            "other_value": ("other", "value"),
+            "first_value": ("named", "first_value"),
+        }
+
+
+class TestMergedWorkflowInput:
+    """An unconfigured root next to an unconnected object input."""
+
+    def _inner(self) -> Workflow:
+        builder = Workflow.builder("merged", result_task="step")
+        builder.task(Double, name="twice")
+        builder.task(Step, name="step", depends_on={"value": ("twice", "value")})
+        return builder.build()
+
+    def test_the_root_takes_its_fields_from_the_merged_input(self) -> None:
+        builder = Workflow.builder("outer", result_task="nested")
+        builder.task(OpenCounter, name="open_counter")
+        builder.task(AddOne, name="add", config_fields=["value"])
+        builder.task(
+            workflow_task(self._inner(), name="nested"),
+            name="nested",
+            depends_on={"counter": ("open_counter", "counter"), "value": ("add", "value")},
+        )
+        config = JobConfiguration({"add": {"value": 1}})
+
+        job = builder.build().run(EmptyConfig(), task_config=config)
+
+        assert job.status == JobStatus.COMPLETED, job.error
+        # (1 + 1) * 2 + 10
+        assert job.result == NumberOutput(value=14)
+
+    def test_a_job_input_without_the_root_fields_is_rejected(self) -> None:
+        with pytest.raises(WorkflowDefinitionError, match="Root task 'twice' expects"):
+            Job(self._inner(), EmptyConfig())

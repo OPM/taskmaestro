@@ -1206,6 +1206,8 @@ def write_definition(
     they are. The result lists the written nested paths per task in
     ``nested``.
     """
+    # Before the nested paths are used, which must be strings
+    _check_saveable(definition)
     if source_dir is not None:
         definition = rebase_nested_paths(definition, source_dir, out_dir)
     _check_nested_files(definition, out_dir)
