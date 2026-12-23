@@ -268,15 +268,55 @@ def _defaulted_inputs(input_type: type[Any]) -> frozenset[str]:
     return names
 
 
+def _alias_path(name: str, info: FieldInfo) -> list[str]:
+    """The keys under which a model reads an aliased field from a dict.
+
+    Takes the first alias choice whose path has only string keys; a path into
+    a list cannot be built from a single value, so the field name is used.
+    """
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    for choice in choices:
+        path = choice.path if isinstance(choice, AliasPath) else [choice]
+        if all(isinstance(key, str) for key in path):
+            return cast(list[str], path)
+    return [name]
+
+
+def _keyed_for_validation(
+    input_type: type[BaseModel], values: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Key values given by field name the way ``input_type`` validates them.
+
+    A field that the model does not accept by name gets its alias instead.
+    """
+    data: dict[str, Any] = {}
+    for name, value in values.items():
+        info = input_type.model_fields[name]
+        path = (
+            [name]
+            if _accepts_field_name(name, info, input_type.model_config)
+            else _alias_path(name, info)
+        )
+        target = data
+        for key in path[:-1]:
+            target = target.setdefault(key, {})
+        target[path[-1]] = value
+    return data
+
+
 def root_input(values: Any, input_type: type[BaseModel]) -> BaseModel:
     """Build the input of an unconfigured root from a merged workflow input."""
     defaulted = _defaulted_inputs(input_type)
-    return input_type(
-        **{
-            name: getattr(values, name)
-            for name in input_type.model_fields
-            if name not in defaulted and hasattr(values, name)
-        }
+    return input_type.model_validate(
+        _keyed_for_validation(
+            input_type,
+            {
+                name: getattr(values, name)
+                for name in input_type.model_fields
+                if name not in defaulted and hasattr(values, name)
+            },
+        )
     )
 
 

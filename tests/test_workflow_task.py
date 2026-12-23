@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, ValidationError, create_model
 
 from taskmaestro import (
     EmptyConfig,
@@ -23,6 +24,7 @@ from taskmaestro import (
 )
 from taskmaestro.hooks.base import BaseHook
 from taskmaestro.task import get_input_type, get_output_type
+from taskmaestro.workflow import root_input
 from tests.conftest import (
     AddOne,
     Counter,
@@ -758,3 +760,91 @@ class TestMergedWorkflowInput:
     def test_a_job_input_without_the_root_fields_is_rejected(self) -> None:
         with pytest.raises(WorkflowDefinitionError, match="Root task 'twice' expects"):
             Job(self._inner(), EmptyConfig())
+
+
+# ============================================================
+# TestAliasedRootInput
+# ============================================================
+
+
+class AliasedStart(BaseModel):
+    start: int = Field(alias="Start")
+
+
+class AliasedRoot(Task[AliasedStart, InnerMid]):
+    name = "aliased_root"
+
+    def run(self, input: AliasedStart, ctx: ExecutionContext) -> InnerMid:
+        return InnerMid(value=input.start)
+
+
+class StepInput(BaseModel):
+    value: int
+    step: int
+
+
+class AddStep(Task[StepInput, InnerMid]):
+    name = "add_step"
+
+    def run(self, input: StepInput, ctx: ExecutionContext) -> InnerMid:
+        return InnerMid(value=input.value + input.step)
+
+
+class TestAliasedRootInput:
+    """The root's input is built from the wrapper's generated input."""
+
+    def _wrapped(self) -> type[Task[Any, Any]]:
+        builder = Workflow.builder("inner")
+        root = builder.task(AliasedRoot, name="root")
+        builder.task(AddStep, name="add", depends_on=root, config_fields=["step"])
+        config = JobConfiguration({"add": {"step": 2}})
+        return workflow_task(builder.build(), job_configuration=config)
+
+    def test_the_generated_input_of_an_aliased_root_runs(self) -> None:
+        Wrapped = self._wrapped()
+        input_type = get_input_type(Wrapped)
+        assert input_type is not AliasedStart
+
+        for given in (input_type.model_validate({"Start": 1}), AliasedStart(Start=1)):
+            assert Wrapped().run(given, ExecutionContext()) == InnerMid(value=3)
+
+    def test_a_job_input_of_the_generated_type_reaches_the_aliased_root(self) -> None:
+        # A job whose root is the wrapper gets the wrapper's input as job input.
+        Wrapped = self._wrapped()
+        outer = Workflow.builder("outer")
+        outer.task(Wrapped, name="nested")
+        job_input = get_input_type(Wrapped).model_validate({"Start": 1})
+
+        job = outer.build().run(job_input)
+
+        assert job.status == JobStatus.COMPLETED, job.error
+        assert job.result == InnerMid(value=3)
+
+    @pytest.mark.parametrize(
+        ("field", "data"),
+        [
+            (Field(alias="Start"), {"Start": 1}),
+            (Field(validation_alias=AliasChoices("Start", "begin")), {"Start": 1}),
+            (Field(validation_alias=AliasPath("range", "start")), {"range": {"start": 1}}),
+            (
+                Field(validation_alias=AliasChoices(AliasPath("items", 0), "Start")),
+                {"Start": 1},
+            ),
+            (Field(alias="Start", validation_alias="start"), {"start": 1}),
+        ],
+    )
+    def test_root_input_keys_values_the_way_the_root_reads_them(
+        self, field: Any, data: dict[str, Any]
+    ) -> None:
+        Root = create_model("Root", start=(int, field), other=(int, 0))
+
+        built = root_input(SimpleNamespace(start=1, other=2), Root)
+
+        assert built == Root.model_validate({**data, "other": 2})
+        assert built.model_fields_set == {"start", "other"}
+
+    def test_a_path_into_a_list_cannot_be_built_and_is_rejected(self) -> None:
+        Root = create_model("Root", start=(int, Field(validation_alias=AliasPath("items", 0))))
+
+        with pytest.raises(ValidationError, match="items"):
+            root_input(SimpleNamespace(start=1), Root)
