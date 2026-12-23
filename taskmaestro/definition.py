@@ -186,6 +186,16 @@ def _add_task_type(
 
 NESTED_TASK_PREFIX = "workflow:"
 _NESTED_INPUT_SEPARATOR = "?input="
+PYTHON_WORKFLOW_PREFIX = "python-workflow:"
+
+
+def python_workflow_task_id(task_name: str) -> str:
+    """Return the task id of a task that wraps a workflow built in Python.
+
+    Such a wrapper (``as_task()``) has no YAML form. Its id is unique per task in
+    the definition and only names its task type; it cannot be saved.
+    """
+    return f"{PYTHON_WORKFLOW_PREFIX}{task_name}"
 
 
 def nested_task_id(workflow_path: str, workflow_input: str | None = None) -> str:
@@ -597,6 +607,31 @@ def _exported_defaults(workflow: Any, name: str, cls: Any) -> dict[str, Any]:
     return exported
 
 
+def _add_python_workflow(
+    definition: dict[str, Any],
+    node: dict[str, Any],
+    cls: type[Any],
+    schema_generator: SchemaGenerator,
+) -> None:
+    """Describe a task that wraps a workflow built in Python (``as_task()``).
+
+    The inner workflow has no file a YAML ``workflow:`` entry can refer to, so
+    the definition stays read-only. The node still gets a task id and a task
+    type, so the wrapper can be shown with its inputs and outputs.
+    """
+    name = node["name"]
+    inner_name = cls._inner_workflow.name
+    task_id = python_workflow_task_id(name)
+    node["task"] = task_id
+    node["python_workflow"] = inner_name
+    _add_task_type(definition, task_id, cls, schema_generator)
+    definition["readonly_reasons"].append(
+        f"Task '{name}' runs the workflow '{inner_name}', which is built in Python "
+        "(as_task() or workflow_task()); only nested workflows from a YAML file "
+        "can be saved"
+    )
+
+
 def definition_from_workflow(
     workflow: Any,
     registered_id: str | None,
@@ -624,7 +659,7 @@ def definition_from_workflow(
             "config_fields": sorted(workflow.get_config_fields(name)),
         }
         if hasattr(cls, "_inner_workflow"):
-            reasons.append(f"Task '{name}' is a nested workflow")
+            _add_python_workflow(definition, node, cls, schema_generator)
         else:
             task_id = _class_task_id(cls, class_ids)
             if task_id is None:
@@ -794,6 +829,13 @@ def _check_saveable(definition: dict[str, Any]) -> None:
                 raise DefinitionError(f"Task '{name}' has an invalid workflow input", task=name)
         elif not node.get("task"):
             raise DefinitionError(f"Task '{name}' has no task type", task=name)
+        elif node.get("python_workflow") is not None or str(node["task"]).startswith(
+            PYTHON_WORKFLOW_PREFIX
+        ):
+            raise DefinitionError(
+                f"Task '{name}' runs a workflow built in Python, which cannot be saved",
+                task=name,
+            )
         names.add(name)
     for edge in definition.get("edges", []):
         for end in ("from", "to"):

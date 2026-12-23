@@ -28,6 +28,8 @@ from taskmaestro.definition import (
     describe_yaml,
     load_definition,
     nested_task_type,
+    python_workflow_task_id,
+    workflow_document,
     write_definition,
 )
 from taskmaestro.exceptions import DefinitionError
@@ -677,9 +679,41 @@ def test_definition_from_workflow_with_unreferenceable_tasks(
     assert definition["editable"] is False
     reasons = definition["readonly_reasons"]
     assert sum("cannot be referenced from YAML" in reason for reason in reasons) == 3
-    assert "Task 'nested' is a nested workflow" in reasons
+    assert any(
+        reason.startswith("Task 'nested' runs the workflow 'inner', which is built in Python")
+        for reason in reasons
+    )
     assert definition["describe"] is None
     assert definition["describe_error"] == {"code": "describe_error", "message": "cannot describe"}
+
+
+def test_python_nested_workflow_is_a_described_read_only_node() -> None:
+    inner = Workflow.builder("inner").add_task(Double).build()
+    workflow = (
+        Workflow.builder("outer", result_task="nested")
+        .add_task(AddOne)
+        .add_task(inner.as_task(name="nested"), depends_on="add_one")
+        .build()
+    )
+
+    definition = definition_from_workflow(workflow, "demo.outer", {})
+
+    assert definition["editable"] is False
+    nested = definition["nodes"][1]
+    assert nested["task"] == python_workflow_task_id("nested") == "python-workflow:nested"
+    assert nested["python_workflow"] == "inner"
+    descriptor = definition["task_types"][nested["task"]]
+    assert descriptor["input_schema"]["title"] == "NumberOutput"
+    assert descriptor["output_schema"]["title"] == "NumberOutput"
+    assert definition["readonly_reasons"] == [
+        "Task 'nested' runs the workflow 'inner', which is built in Python "
+        "(as_task() or workflow_task()); only nested workflows from a YAML file can be saved"
+    ]
+
+    # Clearing the read-only flag does not make the wrapper saveable
+    definition["editable"] = True
+    with pytest.raises(DefinitionError, match="built in Python"):
+        workflow_document(definition)
 
 
 # --- Saving: validation ---
