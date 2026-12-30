@@ -90,7 +90,10 @@ class PrintLabel(Task[LabelInput, ShippingLabel]):
 
 
 def _build() -> Workflow:
-    builder = Workflow.builder("demo_conditional_switch")
+    builder = Workflow.builder(
+        "demo_conditional_switch",
+        description="Route a parcel to a shipping method with a multi-way switch.",
+    )
     parcel = builder.task(
         LoadParcel, config_fields=["parcel_id", "weight_kg", "priority", "destination"]
     )

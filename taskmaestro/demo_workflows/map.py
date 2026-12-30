@@ -79,7 +79,9 @@ class Summarize(Task[SummarizeInput, Summary]):
 
 
 def _build() -> Workflow:
-    builder = Workflow.builder("demo_map")
+    builder = Workflow.builder(
+        "demo_map", description="Build every target of a project with a mapped task."
+    )
     project = builder.task(LoadProject, config_fields=["name", "version"])
     builds = builder.map_task(
         BuildTarget,

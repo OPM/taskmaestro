@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import typing
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar, get_args
@@ -51,11 +52,27 @@ def check_display_name(display_name: object, owner: str) -> None:
         )
 
 
+def check_description(description: object, owner: str) -> None:
+    """Raise WorkflowDefinitionError unless *description* is None or a non-blank string."""
+    if description is None:
+        return
+    if not isinstance(description, str) or not description.strip():
+        raise WorkflowDefinitionError(
+            f"description of {owner} must be a non-empty string, got {description!r}"
+        )
+
+
 def task_display_name(task_cls: type[Any]) -> str:
     """Return a task class's display name, falling back to its name."""
     display_name: str | None = getattr(task_cls, "display_name", None)
     name: str = getattr(task_cls, "name", task_cls.__name__)
     return display_name or name
+
+
+def task_description(task_cls: type[Any]) -> str:
+    """Return a task class's own docstring, or ``""``; docstrings are not inherited."""
+    doc = task_cls.__dict__.get("__doc__")
+    return inspect.cleandoc(doc) if isinstance(doc, str) else ""
 
 
 def get_input_type(task_cls: type[Task[Any, Any]]) -> type[BaseModel]:

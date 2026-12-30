@@ -2168,6 +2168,17 @@ workflow:
         assert workflow.task_display_name("inner") == "Inner Flow"
         assert workflow.task_display_name("again") == "Inner again"
 
+    def test_workflow_description(self, tmp_path: Path) -> None:
+        path = tmp_path / "workflow.yaml"
+        path.write_text(
+            "workflow:\n  name: wf\n  description: Adds one.\n"
+            "  tasks:\n    - task: tests.conftest.AddOne\n      config_fields: [value]\n"
+        )
+        inputs = tmp_path / "input.yaml"
+        inputs.write_text("add_one: {value: 1}\n")
+
+        assert load_workflow_from_yaml(path, inputs).workflow.description == "Adds one."
+
     def test_blank_display_name_is_a_config_error(self, tmp_path: Path) -> None:
         path = tmp_path / "workflow.yaml"
         path.write_text(

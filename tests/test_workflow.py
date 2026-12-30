@@ -1202,6 +1202,21 @@ class LabeledAddOneChild(LabeledAddOne):
     pass
 
 
+class TestDescriptions:
+    @pytest.mark.parametrize("value", ["", "  ", 3])
+    def test_blank_description_is_rejected(self, value: Any) -> None:
+        with pytest.raises(WorkflowDefinitionError, match="description"):
+            Workflow("wf", [LabeledAddOne], description=value)
+        with pytest.raises(WorkflowDefinitionError, match="description"):
+            Workflow.builder("wf", description=value)
+
+    def test_description_is_kept_by_build_and_as_task(self) -> None:
+        wf = Workflow.builder("wf", description="Adds one.").add_task(LabeledAddOne).build()
+        assert wf.description == "Adds one."
+        assert wf.as_task().__doc__ == "Adds one."
+        assert Workflow("plain", [LabeledAddOne]).description is None
+
+
 class TestDisplayNames:
     def test_instance_overrides_class_which_overrides_name(self) -> None:
         builder = Workflow.builder("wf", display_name="My Workflow", result_task="double")
