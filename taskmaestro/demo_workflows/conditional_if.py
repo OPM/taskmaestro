@@ -79,7 +79,10 @@ class Finalize(Task[FinalizeInput, Receipt]):
 
 
 def _build() -> Workflow:
-    builder = Workflow.builder("demo_conditional_if")
+    builder = Workflow.builder(
+        "demo_conditional_if",
+        description="Review an order only when its amount is large (if/else branching).",
+    )
     order = builder.task(LoadOrder, config_fields=["order_id", "customer", "amount"])
     is_large = builder.task(IsLargeOrder, depends_on=order)
     manual = builder.task(ManualReview, depends_on=order, when=is_large.if_true())

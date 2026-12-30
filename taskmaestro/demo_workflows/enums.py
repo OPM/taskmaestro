@@ -65,7 +65,7 @@ class DescribeChoices(Task[Choices, Summary]):
 
 
 workflow = (
-    Workflow.builder("demo_enums")
+    Workflow.builder("demo_enums", description="Describe enum choices passed as task input.")
     .add_task(
         DescribeChoices,
         config_fields=[

@@ -92,7 +92,11 @@ class ValidateRelease(Task[ValidateInput, Verdict]):
 
 
 def _build() -> Workflow:
-    builder = Workflow.builder("demo_collect", display_name="Release checks")
+    builder = Workflow.builder(
+        "demo_collect",
+        display_name="Release checks",
+        description="Run tests, lint and type checks on a package and validate the release.",
+    )
     package = builder.task(LoadPackage, config_fields=["name", "version", "files"])
     tests = builder.task(RunTests, depends_on=package)
     lint = builder.task(RunLint, depends_on=package)

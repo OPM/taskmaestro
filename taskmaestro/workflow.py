@@ -57,6 +57,7 @@ from taskmaestro.exceptions import (
 from taskmaestro.mapping import MappedOutput, TaskMap
 from taskmaestro.task import (
     Task,
+    check_description,
     check_display_name,
     get_input_type,
     get_output_type,
@@ -428,15 +429,19 @@ class Workflow:
         *,
         result_task: type[Task[Any, Any]] | None = None,
         display_name: str | None = None,
+        description: str | None = None,
     ) -> None:
         """Linear shorthand: auto-chain tasks[0] -> tasks[1] -> ... -> tasks[N].
 
         ``display_name`` is an optional human-readable label; ``name`` remains
-        the identifier. For DAG construction, use Workflow.builder() instead.
+        the identifier. ``description`` is an optional short text on what the
+        workflow is for. For DAG construction, use Workflow.builder() instead.
         """
         check_display_name(display_name, f"workflow '{name}'")
+        check_description(description, f"workflow '{name}'")
         self.name = name
         self.display_name = display_name
+        self.description = description
         self._tasks: dict[str, type[Task[Any, Any]]] = {}
         self._display_names: dict[str, str] = {}
         self._dependencies: dict[str, StoredDeps] = {}
@@ -473,9 +478,12 @@ class Workflow:
         *,
         result_task: type[Task[Any, Any]] | str | None = None,
         display_name: str | None = None,
+        description: str | None = None,
     ) -> WorkflowBuilder:
         """Return a builder for DAG construction."""
-        return WorkflowBuilder(name, result_task=result_task, display_name=display_name)
+        return WorkflowBuilder(
+            name, result_task=result_task, display_name=display_name, description=description
+        )
 
     def run(
         self,
@@ -1519,11 +1527,14 @@ class WorkflowBuilder:
         *,
         result_task: type[Task[Any, Any]] | str | None = None,
         display_name: str | None = None,
+        description: str | None = None,
     ) -> None:
         check_display_name(display_name, f"workflow '{name}'")
+        check_description(description, f"workflow '{name}'")
         self._workflow = Workflow.__new__(Workflow)
         self._workflow.name = name
         self._workflow.display_name = display_name
+        self._workflow.description = description
         self._workflow._tasks = {}
         self._workflow._display_names = {}
         self._workflow._dependencies = {}
@@ -1824,6 +1835,7 @@ class WorkflowBuilder:
         workflow = Workflow.__new__(Workflow)
         workflow.name = source.name
         workflow.display_name = source.display_name
+        workflow.description = source.description
         workflow._tasks = dict(source._tasks)
         workflow._display_names = dict(source._display_names)
         # Fan-in dicts are copied because validation may rewrite their entries.

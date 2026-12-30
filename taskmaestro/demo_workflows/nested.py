@@ -85,7 +85,11 @@ class MakeReport(Task[Statistics, Report]):
 
 
 inner_workflow = (
-    Workflow.builder("text_statistics", display_name="Text statistics")
+    Workflow.builder(
+        "text_statistics",
+        display_name="Text statistics",
+        description="Count the words and lines of a text.",
+    )
     .add_task(Normalize)
     .add_task(CountWords, depends_on=Normalize)
     .add_task(CountLines, depends_on=Normalize)
@@ -96,7 +100,11 @@ inner_workflow = (
 AnalyzeText = inner_workflow.as_task(name="analyze_text")
 
 workflow = (
-    Workflow.builder("demo_nested", display_name="Nested text report")
+    Workflow.builder(
+        "demo_nested",
+        display_name="Nested text report",
+        description="Load a text, analyze it with a nested workflow and make a report.",
+    )
     .add_task(LoadText, config_fields=["text"])
     .add_task(AnalyzeText, depends_on=LoadText)
     .add_task(MakeReport, depends_on=AnalyzeText)

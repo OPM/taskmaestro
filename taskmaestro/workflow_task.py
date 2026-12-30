@@ -122,6 +122,7 @@ def workflow_task(
                 raise WorkflowTaskError(inner_wf.name, result_job) from result_job.exception
             return result_job.result
 
+    _WorkflowTask.__doc__ = workflow.description
     _WorkflowTask.__name__ = f"WorkflowTask_{resolved_name}"
     _WorkflowTask.__qualname__ = f"WorkflowTask_{resolved_name}"
 

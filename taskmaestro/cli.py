@@ -34,7 +34,12 @@ from taskmaestro.introspection import (
     jsonable,
 )
 from taskmaestro.job import JobStatus
-from taskmaestro.task import get_input_type, get_output_type, task_display_name
+from taskmaestro.task import (
+    get_input_type,
+    get_output_type,
+    task_description,
+    task_display_name,
+)
 from taskmaestro.workflow import Workflow
 from taskmaestro.yaml_config import (
     LoadedWorkflow,
@@ -172,10 +177,15 @@ def _listing(names: set[str], load: Callable[[str], Any], key: str, as_json: boo
     with redirect_stdout(sys.stderr):
         for identifier in sorted(names):
             try:
-                display_name = _display_name(load(identifier))
+                value = load(identifier)
+                display_name = _display_name(value)
+                description = _description(value)
             except PluginLoadError:
                 display_name = identifier
-            items.append({"id": identifier, "display_name": display_name})
+                description = ""
+            items.append(
+                {"id": identifier, "display_name": display_name, "description": description}
+            )
     if as_json:
         print(json.dumps({key: items}))
     else:
@@ -191,6 +201,12 @@ def _listing(names: set[str], load: Callable[[str], Any], key: str, as_json: boo
 
 def _display_name(value: Any) -> str:
     return value.title if isinstance(value, Workflow) else task_display_name(value)
+
+
+def _description(value: Any) -> str:
+    if isinstance(value, Workflow):
+        return value.description or ""
+    return task_description(value)
 
 
 def _tasks_list(args: argparse.Namespace) -> int:
@@ -222,6 +238,7 @@ def _tasks_describe(args: argparse.Namespace) -> int:
             "identifier": args.name,
             "name": task.name,
             "display_name": task_display_name(task),
+            "description": _description(task),
             "timeout_seconds": task.timeout_seconds,
             "input_schema": input_type.model_json_schema(schema_generator=_TaskSchemaGenerator),
             "output_schema": output_type.model_json_schema(schema_generator=_TaskSchemaGenerator),

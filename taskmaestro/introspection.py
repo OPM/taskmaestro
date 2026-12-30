@@ -7,7 +7,6 @@ by subclassing ``TaskSchemaGenerator`` and overriding ``type_annotations``.
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
 import sys
@@ -27,7 +26,12 @@ from taskmaestro.conditions import Guard, plain_label
 from taskmaestro.dependencies import CollectionRef, FirstOfRef, OutputRef
 from taskmaestro.exceptions import ConfigLoadError, WorkflowDefinitionError
 from taskmaestro.job import EmptyConfig, Job, JobConfiguration
-from taskmaestro.task import get_input_type, get_output_type, task_display_name
+from taskmaestro.task import (
+    get_input_type,
+    get_output_type,
+    task_description,
+    task_display_name,
+)
 from taskmaestro.workflow import Workflow, config_field_adapter
 from taskmaestro.yaml_config import (
     load_input_configuration,
@@ -365,7 +369,7 @@ def task_descriptor(
         "name": getattr(task, "name", task.__name__),
         "display_name": task_display_name(task),
         "python_type": python_type_name(task),
-        "description": inspect.getdoc(task) or "",
+        "description": task_description(task),
         "timeout_seconds": getattr(task, "timeout_seconds", None),
         "input_schema": model_json_schema(get_input_type(task), schema_generator),
         "output_schema": model_json_schema(get_output_type(task), schema_generator),
@@ -442,6 +446,7 @@ def describe_workflow(
     return {
         "workflow": workflow.name,
         "display_name": workflow.title,
+        "description": workflow.description or "",
         "result_task": workflow.result_task_name,
         "tasks": tasks,
     }

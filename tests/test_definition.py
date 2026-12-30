@@ -1009,6 +1009,44 @@ def test_definition_from_workflow_keeps_explicit_display_names() -> None:
     assert [node["display_name"] for node in definition["nodes"]] == ["Start", None]
 
 
+def test_description_round_trips_and_unset_value_is_not_written(tmp_path: Path) -> None:
+    source = DISPLAY_WORKFLOW.replace(
+        "  display_name: My pipeline\n",
+        "  display_name: My pipeline\n  description: Does things.\n",
+    )
+    definition = load_definition(_write(tmp_path / "src", source), describe=True)
+    assert definition["description"] == "Does things."
+    assert definition["describe"]["description"] == "Does things."
+    write_definition(definition, tmp_path / "out")
+    assert load_definition(tmp_path / "out")["description"] == "Does things."
+
+    plain = load_definition(_write(tmp_path / "plain"))
+    assert plain["description"] is None
+    write_definition(plain, tmp_path / "plain_out")
+    assert "description" not in (tmp_path / "plain_out" / "workflow.yaml").read_text()
+
+
+def test_definition_from_workflow_keeps_description() -> None:
+    builder = Workflow.builder("wf", description="Doubles a number.", result_task="double")
+    builder.add_task(AddOne, config_fields=["value"])
+    builder.add_task(Double, depends_on="add_one")
+    definition = definition_from_workflow(builder.build(), None, {})
+    assert definition["description"] == "Doubles a number."
+
+
+def test_load_definition_rejects_blank_description(tmp_path: Path) -> None:
+    source = DISPLAY_WORKFLOW.replace("  display_name: My pipeline\n", "  description: ' '\n")
+    with pytest.raises(DefinitionError, match="description must be a non-empty string"):
+        load_definition(_write(tmp_path / "src", source))
+
+
+def test_write_definition_rejects_blank_description(tmp_path: Path) -> None:
+    definition = load_definition(_write(tmp_path / "src"))
+    definition["description"] = " "
+    with pytest.raises(DefinitionError, match="Invalid workflow description"):
+        write_definition(definition, tmp_path / "out")
+
+
 @pytest.mark.parametrize("value", ["", 3])
 def test_write_definition_rejects_invalid_display_names(tmp_path: Path, value: Any) -> None:
     definition = load_definition(_write(tmp_path / "src"))

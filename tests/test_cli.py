@@ -425,6 +425,7 @@ def test_workflow_describe_without_input(
     description = json.loads(captured.out)
     assert description["workflow"] == "cli_test"
     assert description["display_name"] == "cli_test"
+    assert description["description"] == ""
     assert description["result_task"] == "increment"
     assert len(description["tasks"]) == 1
     task = description["tasks"][0]
@@ -706,9 +707,17 @@ def test_tasks_list_reports_display_names_and_tolerates_broken_plugins(
     assert main(["tasks", "list", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "tasks": [
-            {"id": "a.valid", "display_name": "ExampleTask"},
-            {"id": "m.labeled", "display_name": "Add One"},
-            {"id": "z.broken", "display_name": "z.broken"},
+            {
+                "id": "a.valid",
+                "display_name": "ExampleTask",
+                "description": "",
+            },
+            {
+                "id": "m.labeled",
+                "display_name": "Add One",
+                "description": "",
+            },
+            {"id": "z.broken", "display_name": "z.broken", "description": ""},
         ]
     }
     assert main(["tasks", "list"]) == 0
@@ -746,12 +755,31 @@ def test_tasks_describe_json(
     assert description["identifier"] == "example.increment"
     assert description["name"] == "ExampleTask"
     assert description["display_name"] == "ExampleTask"
+    assert description["description"] == ""
     assert description["timeout_seconds"] is None
     assert description["input_schema"]["properties"]["value"]["type"] == "integer"
     assert description["input_schema"]["required"] == ["value"]
     assert description["output_schema"]["properties"]["value"]["type"] == "integer"
     assert main(["tasks", "describe", "example.increment"]) == 0
     assert json.loads(capsys.readouterr().out) == description
+
+
+def test_tasks_describe_reports_the_docstring_as_description(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entries = [
+        EntryPoint(
+            name="documented", value="tests.test_cli:DocumentedTask", group="taskmaestro.tasks"
+        )
+    ]
+    monkeypatch.setattr("taskmaestro.discovery.entry_points", lambda *, group: entries)
+
+    assert main(["tasks", "describe", "documented", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["description"] == "Adds one.\n\nLonger text."
+    assert main(["tasks", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["tasks"][0]["description"] == (
+        "Adds one.\n\nLonger text."
+    )
 
 
 def test_tasks_describe_runtime_only_objects(
@@ -829,7 +857,7 @@ def test_tasks_describe_broken_plugin(
 
     assert main(["tasks", "list", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "tasks": [{"id": "broken", "display_name": "broken"}]
+        "tasks": [{"id": "broken", "display_name": "broken", "description": ""}]
     }
     assert main(["tasks", "describe", "broken", "--json"]) == 2
     captured = capsys.readouterr()
@@ -852,8 +880,24 @@ def test_python_dash_m_exit_code(tmp_path: Path) -> None:
     assert "Workflow failed at fail: intentional failure" in completed.stderr
 
 
+class DocNumber(BaseModel):
+    value: int
+
+
+class DocumentedTask(Task[DocNumber, DocNumber]):
+    """Adds one.
+
+    Longer text.
+    """
+
+    def run(self, input: DocNumber, ctx: ExecutionContext) -> DocNumber:
+        return DocNumber(value=input.value + 1)
+
+
 configured_workflow = (
-    Workflow.builder("example", display_name="Example flow")
+    Workflow.builder(
+        "example", display_name="Example flow", description="Increment a configured value."
+    )
     .add_task(ExampleTask, config_fields=["value"], display_name="Increment")
     .build()
 )
@@ -885,8 +929,12 @@ def test_workflow_list(registered_workflows: None, capsys: pytest.CaptureFixture
     assert main(["workflow", "list", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "workflows": [
-            {"id": "broken", "display_name": "broken"},
-            {"id": "example", "display_name": "Example flow"},
+            {"id": "broken", "display_name": "broken", "description": ""},
+            {
+                "id": "example",
+                "display_name": "Example flow",
+                "description": "Increment a configured value.",
+            },
         ]
     }
     assert main(["workflow", "list"]) == 0
@@ -927,6 +975,7 @@ def test_registered_workflow_describe(
     assert description["workflow"] == "example"
     assert description["source"] == {"kind": "entry_point", "name": "example"}
     assert description["display_name"] == "Example flow"
+    assert description["description"] == "Increment a configured value."
     assert description["tasks"][0]["display_name"] == "Increment"
     assert description["tasks"][0]["config_values"] is None
 

@@ -209,6 +209,11 @@ or `name`. A nested workflow task (`as_task()`, `workflow_task()` or a YAML `wor
 entry) uses the inner workflow's `display_name` unless one is given. Empty or blank
 display names are rejected.
 
+An optional `description` (`Workflow(..., description=...)`, `Workflow.builder(...,
+description=...)` or `workflow.description` in YAML) is a short text on what the workflow is
+for. It is reported by `workflow list --json` and `workflow describe` (`""` when unset), and
+round-trips through workflow definitions.
+
 ## Per-Task Configuration
 
 `JobConfiguration` provides static config values for individual tasks, merged with upstream outputs at runtime. Declare which fields come from config with `config_fields`:
@@ -704,12 +709,12 @@ taskmaestro tasks list --json
 taskmaestro tasks describe acme.prepare --json
 ```
 
-`list --json` emits `{"tasks": [{"id": "acme.prepare", "display_name": "Prepare"}, ...]}`
+`list --json` emits `{"tasks": [{"id": "acme.prepare", "display_name": "Prepare", "description": "..."}, ...]}`
 in sorted order; an empty list means no task plugins are installed. `list` loads each
 plugin to read its display name; a plugin that cannot be loaded is still listed, with its
 identifier as display name (output printed while importing goes to stderr).
 `describe --json` loads only the named plugin and emits its registered `identifier`,
-task `name`, `display_name`, `timeout_seconds`, and Pydantic
+task `name`, `display_name`, `description` (the class docstring), `timeout_seconds`, and Pydantic
 `input_schema` / `output_schema` (JSON Schema objects). These commands inspect
 **installed entry points**, not task classes local to a workflow YAML file. Without
 `--json`, `list` prints one identifier per line, followed by `  (Display name)` when it
@@ -964,7 +969,7 @@ is a configuration error whose message lists the registered workflows. Input
 files work the same for both kinds, but registered workflows always run with a
 default `Runner` and `ExecutionContext`; their root tasks take input values only
 for declared `config_fields`. `workflow list` prints the registered names (one
-per line, or `{"workflows": [{"id": ..., "display_name": ...}]}` with `--json`);
+per line, or `{"workflows": [{"id": ..., "display_name": ..., "description": ...}]}` with `--json`);
 like `tasks list` it loads the plugins, but one broken plugin does not break the
 list. In Python, use
 `load_registered_workflow(name, input_path)`.
@@ -1007,7 +1012,7 @@ application-generated stderr may contain sensitive data.
 
 Inspect a workflow **before its input file is complete** with
 `taskmaestro workflow describe workflow.yaml --json`. The JSON contains the
-workflow name, `display_name` and result task plus topologically ordered task
+workflow name, `display_name`, `description` and result task plus topologically ordered task
 instances. Each instance includes its `name`, `display_name`, `python_type`, `depends_on` references (`task` /
 `field`), `config_fields`, `required_input_fields`, optional `map` configuration,
 and Pydantic input/output schemas. Collection dependencies include their kind

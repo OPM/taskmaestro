@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from taskmaestro.conditions import Condition, when
 from taskmaestro.context import ExecutionContext
@@ -155,8 +162,16 @@ class WorkflowSectionConfig(BaseModel):
 
     name: str
     display_name: str | None = None
+    description: str | None = None
     result_task: str | None = None
     tasks: list[TaskConfig] = Field(min_length=1)
+
+    @field_validator("description")
+    @classmethod
+    def _check_description(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("description must be a non-empty string")
+        return value
 
 
 class YamlWorkflowConfig(BaseModel):
@@ -571,6 +586,7 @@ def _load_workflow_only(
             config.workflow.name,
             result_task=result_task_name,
             display_name=config.workflow.display_name,
+            description=config.workflow.description,
         )
     except WorkflowDefinitionError as exc:
         raise ConfigLoadError(f"Workflow validation failed: {exc}") from exc

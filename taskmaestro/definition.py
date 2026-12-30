@@ -86,11 +86,14 @@ def _map_json(task_map: Any) -> dict[str, Any]:
     }
 
 
-def _empty_definition(name: str, display_name: str | None = None) -> dict[str, Any]:
+def _empty_definition(
+    name: str, display_name: str | None = None, description: str | None = None
+) -> dict[str, Any]:
     return {
         "format": DEFINITION_FORMAT,
         "name": name,
         "display_name": display_name,
+        "description": description,
         "result_task": None,
         "editable": True,
         "readonly_reasons": [],
@@ -587,7 +590,9 @@ def load_definition(
     except ValidationError as exc:
         raise DefinitionError(f"YAML schema validation error: {exc}") from exc
 
-    definition = _empty_definition(config.workflow.name, config.workflow.display_name)
+    definition = _empty_definition(
+        config.workflow.name, config.workflow.display_name, config.workflow.description
+    )
     definition["source"] = {
         "workflow_yaml": str(workflow_path),
         "input_yaml": str(input_path) if input_path.exists() else None,
@@ -707,7 +712,7 @@ def definition_from_workflow(
     """
     from taskmaestro.dependencies import CollectionRef, FirstOfRef
 
-    definition = _empty_definition(workflow.name, workflow.display_name)
+    definition = _empty_definition(workflow.name, workflow.display_name, workflow.description)
     definition["source"]["registered_id"] = registered_id
     reasons = definition["readonly_reasons"]
 
@@ -868,6 +873,8 @@ def _check_saveable(definition: dict[str, Any]) -> None:
         raise DefinitionError(f"Invalid workflow name '{definition.get('name', '')}'")
     if not _is_display_name(definition.get("display_name")):
         raise DefinitionError(f"Invalid workflow display name {definition.get('display_name')!r}")
+    if not _is_display_name(definition.get("description")):
+        raise DefinitionError(f"Invalid workflow description {definition.get('description')!r}")
     nodes = definition.get("nodes", [])
     if not nodes:
         raise DefinitionError("The workflow has no tasks")
@@ -1093,6 +1100,8 @@ def workflow_document(definition: dict[str, Any]) -> dict[str, Any]:
     section: dict[str, Any] = {"name": definition["name"]}
     if definition.get("display_name"):
         section["display_name"] = definition["display_name"]
+    if definition.get("description"):
+        section["description"] = definition["description"]
     if definition.get("result_task"):
         section["result_task"] = definition["result_task"]
     section["tasks"] = tasks
